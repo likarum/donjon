@@ -122,5 +122,18 @@ before=$(cat "$XDG_CONFIG_HOME/donjon/e2e.lock")
 echo true | (cd "$t/work" && "$donjon" e2e)
 [[ $before == "$(cat "$XDG_CONFIG_HOME/donjon/e2e.lock")" ]] || { echo "FAILED: lock rewritten for no reason" >&2; failed=1; }
 
+# A declared command and its menu entry.
+sed -i 's|^packages = .*|&\ncommand = ["sh", "-c", "echo declared-$DONJON-$0", "~/x"]|' "$XDG_CONFIG_HOME/donjon/e2e.toml"
+printf '\n[launcher]\nname = "E2E"\nicon = "~/icon.png"\n' >> "$XDG_CONFIG_HOME/donjon/e2e.toml"
+[[ $(cd "$t/work" && "$donjon" e2e) == "declared-e2e-$HOME/x" ]] ||
+    { echo "FAILED: run.command" >&2; failed=1; }
+[[ $(cd "$t/work" && echo 'echo shell-$DONJON' | "$donjon" e2e --shell) == shell-e2e ]] ||
+    { echo "FAILED: donjon NAME --shell" >&2; failed=1; }
+[[ $before == "$(cat "$XDG_CONFIG_HOME/donjon/e2e.lock")" ]] || { echo "FAILED: lock rewritten by run.command" >&2; failed=1; }
+XDG_DATA_HOME=$t/share "$donjon" launcher e2e
+entry=$t/share/applications/donjon-e2e.desktop
+grep -qx "Exec=donjon e2e" "$entry" && grep -qx "Name=E2E" "$entry" && grep -qx "Icon=$HOME/icon.png" "$entry" ||
+    { echo "FAILED: menu entry" >&2; failed=1; }
+
 (( failed )) && exit 1
 echo "End-to-end test passed."

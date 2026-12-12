@@ -12,8 +12,10 @@ use std::collections::BTreeMap;
 const USAGE: &str = "\
 donjon — bwrap sandboxes described by a TOML file
 
-  donjon NAME            open a shell in the sandbox NAME
+  donjon NAME            run run.command in the sandbox NAME, or a shell
+  donjon NAME --shell    open a shell in the sandbox NAME
   donjon NAME -- CMD...  run CMD in the sandbox NAME
+  donjon launcher NAME   write the menu entry declared in [launcher]
   donjon show NAME       what the sandbox can read, write and reach
   donjon log NAME        connections allowed and denied in the last sessions
   donjon update NAME     move nixpkgs to the latest revision of the branch
@@ -21,6 +23,21 @@ donjon — bwrap sandboxes described by a TOML file
 
 One sandbox = one file ~/.config/donjon/NAME.toml. Anything not declared
 there is denied.";
+
+/// Progress and errors go to the terminal, and to a desktop notification
+/// when there is none: a sandbox started from a menu has nowhere to print.
+fn say(message: &str) {
+    use std::io::IsTerminal;
+    eprintln!("donjon: {message}");
+    if !std::io::stderr().is_terminal() {
+        let _ = std::process::Command::new("notify-send")
+            .args(["--app-name=donjon", "--", "donjon", message])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status();
+    }
+}
 
 fn main() {
     let mut argv = std::env::args();
@@ -35,7 +52,7 @@ fn main() {
     let code = match dispatch(&args) {
         Ok(code) => code,
         Err(e) => {
-            eprintln!("donjon: {e}");
+            say(&e);
             1
         }
     };
@@ -56,8 +73,12 @@ fn dispatch(args: &[String]) -> Result<i32> {
             Ok(0)
         }
         ["update", name] => update(name),
-        [name] if !name.starts_with('-') => enter(name, &[]),
-        [name, "--", ..] if !name.starts_with('-') && args.len() > 2 => enter(name, &args[2..]),
+        ["launcher", name] => launcher(name),
+        [name] if !name.starts_with('-') => enter(name, None),
+        [name, "--shell"] if !name.starts_with('-') => enter(name, Some(&[])),
+        [name, "--", ..] if !name.starts_with('-') && args.len() > 2 => {
+            enter(name, Some(&args[2..]))
+        }
         _ => {
             eprintln!("{USAGE}");
             Ok(2)
@@ -81,10 +102,59 @@ fn update(name: &str) -> Result<i32> {
     Ok(0)
 }
 
-fn enter(name: &str, command: &[String]) -> Result<i32> {
+/// `run.command` with `~/` resolved: no shell does it in the sandbox.
+fn declared_command(cfg: &config::Config, home: &std::path::Path) -> Vec<String> {
+    cfg.run
+        .command
+        .iter()
+        .map(|arg| match arg.strip_prefix("~/") {
+            Some(rest) => home.join(rest).to_string_lossy().into_owned(),
+            None => arg.clone(),
+        })
+        .collect()
+}
+
+fn launcher(name: &str) -> Result<i32> {
+    let p = config::paths(name)?;
+    let cfg = config::load(&p)?;
+    let file = config::desktop_file(name)?;
+    let Some(l) = &cfg.launcher else {
+        return match std::fs::remove_file(&file) {
+            Ok(()) => {
+                println!("removed {}", file.display());
+                Ok(0)
+            }
+            Err(_) => Err(format!("{}: no [launcher] section", p.toml.display())),
+        };
+    };
+    let home = config::home_dir()?;
+    let escape = |s: &str| s.replace('\\', "\\\\");
+    let mut entry = format!(
+        "[Desktop Entry]\nType=Application\nName={}\nComment=donjon sandbox {name}\n\
+         Exec=donjon {name}\nTerminal=false\n",
+        escape(&l.name)
+    );
+    if let Some(icon) = &l.icon {
+        let icon = match icon.strip_prefix("~/") {
+            Some(rest) => home.join(rest).to_string_lossy().into_owned(),
+            None => icon.clone(),
+        };
+        entry.push_str(&format!("Icon={}\n", escape(&icon)));
+    }
+    if let Some(dir) = file.parent() {
+        std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    }
+    std::fs::write(&file, entry).map_err(|e| format!("{}: {e}", file.display()))?;
+    println!("wrote {}", file.display());
+    Ok(0)
+}
+
+fn enter(name: &str, command: Option<&[String]>) -> Result<i32> {
     let p = config::paths(name)?;
     let cfg = config::load(&p)?;
     let host_home = config::home_dir()?;
+    let declared = declared_command(&cfg, &host_home);
+    let command = command.unwrap_or(&declared);
     let cwd = std::env::current_dir().map_err(|e| e.to_string())?;
     // Mounts are checked before any build: a refused config must not cost a
     // download.
@@ -130,6 +200,16 @@ fn show(name: &str) -> Result<i32> {
     let ports: Vec<String> = cfg.net.host_ports.iter().map(u16::to_string).collect();
     println!("Sandbox {name}  ({})", p.toml.display());
     println!("  packages           {}", or_none(&cfg.run.packages));
+    if !cfg.run.command.is_empty() {
+        println!("  command            {}", cfg.run.command.join(" "));
+    }
+    if let Some(l) = &cfg.launcher {
+        let state = match config::desktop_file(name) {
+            Ok(f) if f.exists() => "in the menu",
+            _ => "not written, run donjon launcher",
+        };
+        println!("  menu entry         {} ({state})", l.name);
+    }
     println!("  nixpkgs            {} ({pin})", cfg.run.nixpkgs);
     println!("  sandbox home       {}", cfg.fs.home);
     println!("  read-write         {}", or_none(&cfg.fs.rw));
@@ -141,7 +221,7 @@ fn show(name: &str) -> Result<i32> {
     println!(
         "  domains (HTTPS)    {}",
         if cfg.net.domains.is_empty() {
-            "aucun".into()
+            "none".into()
         } else {
             format!("{} and their subdomains", cfg.net.domains.join(", "))
         }
@@ -149,7 +229,7 @@ fn show(name: &str) -> Result<i32> {
     println!(
         "  host ports         {}",
         if ports.is_empty() {
-            "aucun".into()
+            "none".into()
         } else {
             ports.join(", ")
         }

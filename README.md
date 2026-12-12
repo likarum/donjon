@@ -61,8 +61,10 @@ environment.systemPackages = [ inputs.donjon.packages.${pkgs.system}.default ];
 
 | Command | Effect |
 |---|---|
-| `donjon NAME` | Open a shell in the sandbox `NAME`. |
+| `donjon NAME` | Run `run.command` in the sandbox `NAME`, or open a shell if there is none. |
+| `donjon NAME --shell` | Open a shell in the sandbox `NAME`. |
 | `donjon NAME -- CMD…` | Run `CMD` in the sandbox `NAME`. |
+| `donjon launcher NAME` | Write the menu entry declared in `[launcher]`, or remove it if the section is gone. |
 | `donjon show NAME` | Show what the sandbox can read, write and reach. |
 | `donjon log NAME` | List the connections allowed and denied, for each of the last ten sessions. |
 | `donjon update NAME` | Move nixpkgs to the latest revision of the branch. |
@@ -81,6 +83,7 @@ is an error.
 | `run.nixpkgs` | Branch or revision of `NixOS/nixpkgs`. Required. |
 | `run.packages` | Packages of the sandbox: nixpkgs attributes or expressions, such as `python3.withPackages (p: [ p.requests ])`. |
 | `run.dev` | `true` for a build environment like `nix-shell -p`: C compiler, `pkg-config` and the headers of the packages. |
+| `run.command` | What `donjon NAME` runs, as a list of arguments. An argument starting with `~/` is relative to the home. Without it, `donjon NAME` opens a shell. |
 | `fs.home` | Host directory used as `~` in the sandbox. Required, created if missing. |
 | `fs.rw` | Host paths visible read-write. |
 | `fs.ro` | Host paths visible read-only. |
@@ -96,6 +99,8 @@ is an error.
 | `desktop.gamepads` | Lend the gamepads plugged in at launch, not keyboards or mice. |
 | `desktop.awake` | Prevent the host from sleeping while the sandbox runs. |
 | `env` | Environment variables of the sandbox. A value starting with `~/` is relative to the home. |
+| `launcher.name` | Name of the sandbox in the application menu. Needs `run.command`. |
+| `launcher.icon` | Icon of the menu entry: a name of the icon theme, or a path on the host. |
 
 In `fs`, `~` is the home of the host and a relative path starts from the
 directory where `donjon` is launched. Each path appears in the sandbox at the
@@ -110,6 +115,7 @@ or `x11`, `audio` and `gamepads`:
 [run]
 nixpkgs = "nixos-26.11"
 packages = ["steam-run"]
+command = ["steam-run", "~/MyGame/start"]
 
 [fs]
 home = "~/donjons/game"
@@ -122,9 +128,19 @@ gamepads = true
 awake = true
 ```
 
-```console
-$ donjon game -- steam-run ~/MyGame/start
+[launcher]
+name = "My Game"
+icon = "~/donjons/game/MyGame/icon.png"
 ```
+
+```console
+$ donjon game            # starts the game
+$ donjon launcher game   # adds it to the application menu
+```
+
+`donjon launcher` writes `~/.local/share/applications/donjon-NAME.desktop`,
+which runs `donjon NAME`. Started from a menu, donjon has no terminal: build
+progress and errors are shown as desktop notifications (`notify-send`).
 
 ## Package versions
 

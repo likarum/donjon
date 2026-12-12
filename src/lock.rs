@@ -218,7 +218,7 @@ pub fn dev_env(cfg: &Config, p: &Paths, lock: &Lock) -> Result<BTreeMap<String, 
         return Ok(BTreeMap::new());
     }
     if !dev_file(p).exists() {
-        eprintln!("donjon: preparing the build environment...");
+        crate::say("preparing the build environment...");
         build_dev(p, &lock.rev, &lock.nar_hash, &lock.packages)?;
     }
     let text = std::fs::read_to_string(dev_file(p)).map_err(|e| e.to_string())?;
@@ -283,15 +283,15 @@ pub fn ensure(name: &str, cfg: &Config, p: &Paths, update: bool) -> Result<Lock>
         return Ok(l.clone());
     }
     let before = old.as_ref().map(|l| references(&l.env)).unwrap_or_default();
-    eprintln!(
-        "donjon: building the environment of {name} ({} package(s), nixpkgs {})...",
+    crate::say(&format!(
+        "building the environment of {name} ({} package(s), nixpkgs {})...",
         packages.len(),
         short(&rev)
-    );
+    ));
     let env = build(name, p, &rev, &nar_hash, &packages)?;
     let _ = std::fs::remove_file(dev_file(p));
     if cfg.run.dev {
-        eprintln!("donjon: preparing the build environment...");
+        crate::say("preparing the build environment...");
         build_dev(p, &rev, &nar_hash, &packages)?;
     }
     let lock = Lock {

@@ -7,7 +7,7 @@ pub type Result<T> = std::result::Result<T, String>;
 /// Port of the sandbox where the egress proxy listens.
 pub const PROXY_PORT: u16 = 3128;
 
-const RESERVED: [&str; 4] = ["update", "show", "log", "help"];
+const RESERVED: [&str; 5] = ["update", "show", "log", "launcher", "help"];
 
 #[derive(Debug, Deserialize, Clone, PartialEq)]
 #[serde(deny_unknown_fields)]
@@ -20,6 +20,7 @@ pub struct Config {
     pub desktop: Desktop,
     #[serde(default)]
     pub env: BTreeMap<String, String>,
+    pub launcher: Option<Launcher>,
 }
 
 #[derive(Debug, Deserialize, Clone, PartialEq)]
@@ -31,6 +32,18 @@ pub struct Run {
     /// Build environment, like `nix-shell -p`.
     #[serde(default)]
     pub dev: bool,
+    /// What `donjon NAME` runs; a shell when empty.
+    #[serde(default)]
+    pub command: Vec<String>,
+}
+
+/// Menu entry of the sandbox, written by `donjon launcher NAME`.
+#[derive(Debug, Deserialize, Clone, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct Launcher {
+    pub name: String,
+    /// Icon name of the theme, or path on the host.
+    pub icon: Option<String>,
 }
 
 #[derive(Debug, Deserialize, Clone, PartialEq)]
@@ -126,6 +139,14 @@ pub fn home_dir() -> Result<PathBuf> {
         .ok_or_else(|| "HOME is not set".to_string())
 }
 
+/// Menu entry of a sandbox on the host.
+pub fn desktop_file(name: &str) -> Result<PathBuf> {
+    check_name(name)?;
+    Ok(env_dir("XDG_DATA_HOME", ".local/share")?
+        .join("applications")
+        .join(format!("donjon-{name}.desktop")))
+}
+
 pub fn config_dir() -> Result<PathBuf> {
     Ok(env_dir("XDG_CONFIG_HOME", ".config")?.join("donjon"))
 }
@@ -219,6 +240,21 @@ pub fn parse(text: &str) -> Result<Config> {
     }
     if let Some(p) = cfg.run.packages.iter().find(|p| p.trim().is_empty()) {
         return Err(format!("run.packages contains an empty entry: \"{p}\""));
+    }
+    if cfg.run.command.first().is_some_and(|c| c.trim().is_empty()) {
+        return Err("run.command starts with an empty entry".into());
+    }
+    if let Some(l) = &cfg.launcher {
+        if cfg.run.command.is_empty() {
+            return Err("launcher: set run.command, a menu entry cannot open a shell".into());
+        }
+        let plain = |s: &str| !s.trim().is_empty() && !s.chars().any(char::is_control);
+        if !plain(&l.name) {
+            return Err("launcher.name: one line of text".into());
+        }
+        if l.icon.as_deref().is_some_and(|i| !plain(i)) {
+            return Err("launcher.icon: an icon name or a path".into());
+        }
     }
     for d in &mut cfg.net.domains {
         *d = d.trim().trim_end_matches('.').to_ascii_lowercase();
@@ -468,5 +504,18 @@ mod tests {
         c.fs.rw = vec!["~/absent".into()];
         assert!(mounts(&c, &p, &host_home, &proj).is_err());
         std::fs::remove_dir_all(&tmp).unwrap();
+    }
+
+    #[test]
+    fn launcher_needs_a_command() {
+        let base = "[run]\nnixpkgs=\"x\"\n{cmd}[fs]\nhome=\"/b\"\n[launcher]\nname=\"{name}\"\n";
+        let with =
+            |cmd: &str, name: &str| parse(&base.replace("{cmd}", cmd).replace("{name}", name));
+        assert!(with("", "Game").is_err());
+        assert!(with("command=[\"\"]\n", "Game").is_err());
+        assert!(with("command=[\"run\"]\n", "a\\nb").is_err());
+        let cfg = with("command=[\"run\", \"~/x\"]\n", "Game").unwrap();
+        assert_eq!(cfg.run.command, ["run", "~/x"]);
+        assert_eq!(cfg.launcher.unwrap().name, "Game");
     }
 }
