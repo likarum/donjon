@@ -1,6 +1,7 @@
 //! Egress proxy, host side. The sandbox has no network: its only way out is a
 //! Unix socket to this proxy, which only accepts `CONNECT` to a listed domain
-//! (port 443) or to a declared host port.
+//! (port 443) or to a declared host port, and any TCP port of a listed
+//! address, by `CONNECT` or plain HTTP.
 
 use std::fs::File;
 use std::io::{Read, Write};
@@ -16,12 +17,14 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 pub struct Policy {
     pub domains: Vec<String>,
     pub host_ports: Vec<u16>,
+    pub hosts: Vec<IpAddr>,
 }
 
 #[derive(Debug, PartialEq)]
 pub enum Verdict {
     Domain,
     HostPort,
+    Address(IpAddr),
     Refuse(&'static str),
 }
 
@@ -42,7 +45,18 @@ pub fn decide(policy: &Policy, host: &str, port: u16) -> Verdict {
             Verdict::Refuse("undeclared host port")
         };
     }
-    if host.parse::<IpAddr>().is_ok() || host.starts_with('[') {
+    let literal = host
+        .strip_prefix('[')
+        .and_then(|h| h.strip_suffix(']'))
+        .unwrap_or(host);
+    if let Ok(ip) = literal.parse::<IpAddr>() {
+        return if policy.hosts.contains(&ip) {
+            Verdict::Address(ip)
+        } else {
+            Verdict::Refuse("IP address not in net.hosts")
+        };
+    }
+    if host.starts_with('[') {
         return Verdict::Refuse("IP address");
     }
     if port != 443 {
@@ -70,16 +84,64 @@ pub fn reachable(ip: IpAddr) -> bool {
     }
 }
 
-fn parse_connect(head: &str) -> Option<(String, u16)> {
-    let mut parts = head.lines().next()?.split_whitespace();
-    if parts.next()? != "CONNECT" {
+/// What the sandbox asks for: a tunnel, or a plain HTTP request to forward.
+#[derive(Debug, PartialEq)]
+struct Request {
+    host: String,
+    port: u16,
+    /// For plain HTTP, the head to send upstream in place of the one received.
+    forward: Option<String>,
+}
+
+fn authority(text: &str, default_port: Option<u16>) -> Option<(String, u16)> {
+    let (host, port) = match text.rsplit_once(':') {
+        // A colon inside brackets belongs to an IPv6 address, not to a port.
+        Some((h, p)) if !p.contains(']') => (h, p.parse().ok()?),
+        _ => (text, default_port?),
+    };
+    Some((host.trim_end_matches('.').to_ascii_lowercase(), port))
+}
+
+fn parse_request(head: &str) -> Option<Request> {
+    let mut lines = head.split("\r\n");
+    let mut parts = lines.next()?.split_whitespace();
+    let (method, target, version) = (parts.next()?, parts.next()?, parts.next()?);
+    if method == "CONNECT" {
+        let (host, port) = authority(target, None)?;
+        return Some(Request {
+            host,
+            port,
+            forward: None,
+        });
+    }
+    let rest = target.strip_prefix("http://")?;
+    let (auth, path) = match rest.find('/') {
+        Some(i) => (&rest[..i], &rest[i..]),
+        None => (rest, "/"),
+    };
+    if auth.contains('@') {
         return None;
     }
-    let (host, port) = parts.next()?.rsplit_once(':')?;
-    Some((
-        host.trim_end_matches('.').to_ascii_lowercase(),
-        port.parse().ok()?,
-    ))
+    let (host, port) = authority(auth, Some(80))?;
+    // One request per connection: the bytes that follow are relayed as they
+    // are, and must not carry a request meant for another host.
+    let mut forward = format!("{method} {path} {version}\r\n");
+    for line in lines.filter(|l| !l.is_empty()) {
+        let name = line.split(':').next().unwrap_or("").to_ascii_lowercase();
+        if !matches!(
+            name.as_str(),
+            "connection" | "proxy-connection" | "proxy-authorization"
+        ) {
+            forward.push_str(line);
+            forward.push_str("\r\n");
+        }
+    }
+    forward.push_str("Connection: close\r\n\r\n");
+    Some(Request {
+        host,
+        port,
+        forward: Some(forward),
+    })
 }
 
 fn read_head(s: &mut UnixStream) -> Option<String> {
@@ -98,6 +160,7 @@ fn read_head(s: &mut UnixStream) -> Option<String> {
 fn dial(verdict: &Verdict, host: &str, port: u16) -> Result<TcpStream, String> {
     let addrs: Vec<SocketAddr> = match verdict {
         Verdict::HostPort => vec![SocketAddr::from(([127, 0, 0, 1], port))],
+        Verdict::Address(ip) => vec![SocketAddr::new(*ip, port)],
         _ => (host, port)
             .to_socket_addrs()
             .map_err(|e| e.to_string())?
@@ -123,18 +186,25 @@ fn log(log: &Log, line: String) {
 }
 
 fn handle(mut client: UnixStream, policy: &Policy, lg: &Log) {
-    let Some((host, port)) = read_head(&mut client).as_deref().and_then(parse_connect) else {
-        log(lg, "DENIED ? (request that is not a CONNECT)".into());
+    let Some(request) = read_head(&mut client).as_deref().and_then(parse_request) else {
+        log(lg, "DENIED ? (neither CONNECT nor plain HTTP)".into());
         let _ = client.write_all(b"HTTP/1.1 405 Method Not Allowed\r\n\r\n");
         return;
     };
-    let verdict = decide(policy, &host, port);
+    let (host, port) = (request.host, request.port);
+    let verdict = match decide(policy, &host, port) {
+        // Plain HTTP would send what a listed domain receives in the clear.
+        Verdict::Domain | Verdict::HostPort if request.forward.is_some() => {
+            Verdict::Refuse("plain HTTP outside net.hosts")
+        }
+        v => v,
+    };
     if let Verdict::Refuse(why) = verdict {
         log(lg, format!("DENIED {host}:{port} ({why})"));
         let _ = client.write_all(b"HTTP/1.1 403 Forbidden\r\n\r\n");
         return;
     }
-    let upstream = match dial(&verdict, &host, port) {
+    let mut upstream = match dial(&verdict, &host, port) {
         Ok(s) => s,
         Err(e) => {
             log(lg, format!("FAILED {host}:{port} ({e})"));
@@ -143,10 +213,11 @@ fn handle(mut client: UnixStream, policy: &Policy, lg: &Log) {
         }
     };
     log(lg, format!("OK {host}:{port}"));
-    if client
-        .write_all(b"HTTP/1.1 200 Connection established\r\n\r\n")
-        .is_err()
-    {
+    let started = match &request.forward {
+        Some(head) => upstream.write_all(head.as_bytes()),
+        None => client.write_all(b"HTTP/1.1 200 Connection established\r\n\r\n"),
+    };
+    if started.is_err() {
         return;
     }
     let (Ok(mut c2), Ok(mut u2)) = (client.try_clone(), upstream.try_clone()) else {
@@ -183,7 +254,45 @@ mod tests {
         Policy {
             domains: vec!["github.com".into()],
             host_ports: vec![8080],
+            hosts: vec!["10.0.0.7".parse().unwrap()],
         }
+    }
+
+    #[test]
+    fn listed_addresses_are_reachable_on_any_port() {
+        let p = policy();
+        let ip = "10.0.0.7".parse().unwrap();
+        assert_eq!(decide(&p, "10.0.0.7", 22), Verdict::Address(ip));
+        assert_eq!(decide(&p, "10.0.0.7", 8443), Verdict::Address(ip));
+        assert!(matches!(decide(&p, "10.0.0.8", 22), Verdict::Refuse(_)));
+        assert!(matches!(decide(&p, "10.0.0.70", 22), Verdict::Refuse(_)));
+    }
+
+    #[test]
+    fn plain_http_is_rewritten_for_the_origin() {
+        let r = parse_request(
+            "POST http://10.0.0.7:8080/v1/x?a=b HTTP/1.1\r\nHost: 10.0.0.7:8080\r\n\
+             Proxy-Connection: keep-alive\r\nContent-Length: 2\r\n\r\n",
+        )
+        .unwrap();
+        assert_eq!((r.host.as_str(), r.port), ("10.0.0.7", 8080));
+        assert_eq!(
+            r.forward.unwrap(),
+            "POST /v1/x?a=b HTTP/1.1\r\nHost: 10.0.0.7:8080\r\nContent-Length: 2\r\n\
+             Connection: close\r\n\r\n"
+        );
+        let r = parse_request("GET http://10.0.0.7 HTTP/1.1\r\n\r\n").unwrap();
+        assert_eq!(
+            (r.port, r.forward.unwrap().starts_with("GET / ")),
+            (80, true)
+        );
+        assert!(parse_request("GET http://u@10.0.0.7/ HTTP/1.1\r\n\r\n").is_none());
+        assert!(parse_request("GET /local HTTP/1.1\r\n\r\n").is_none());
+        let c = parse_request("CONNECT Example.com.:443 HTTP/1.1\r\n\r\n").unwrap();
+        assert_eq!(
+            (c.host.as_str(), c.port, c.forward),
+            ("example.com", 443, None)
+        );
     }
 
     #[test]
@@ -221,13 +330,8 @@ mod tests {
     }
 
     #[test]
-    fn parses_connect_lines() {
-        assert_eq!(
-            parse_connect("CONNECT API.GitHub.com.:443 HTTP/1.1\r\n\r\n"),
-            Some(("api.github.com".into(), 443))
-        );
-        assert_eq!(parse_connect("GET http://x/ HTTP/1.1\r\n\r\n"), None);
-        assert_eq!(parse_connect("CONNECT nope HTTP/1.1\r\n\r\n"), None);
+    fn a_connect_target_needs_a_port() {
+        assert!(parse_request("CONNECT nope HTTP/1.1\r\n\r\n").is_none());
     }
 
     fn ask(sock: &std::path::Path, target: &str) -> (String, UnixStream) {
@@ -257,6 +361,7 @@ mod tests {
             Policy {
                 domains: vec![],
                 host_ports: vec![port],
+                hosts: vec![],
             },
             File::create(&logp).unwrap(),
         );

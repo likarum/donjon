@@ -88,6 +88,7 @@ is an error.
 | `fs.protect_git` | `true` by default: in a `fs.rw` path that holds a Git repository, `.git/config` and `.git/hooks` stay read-only. |
 | `net.domains` | Domains reachable over HTTPS (port 443), subdomains included. |
 | `net.host_ports` | TCP ports of the host reachable at `127.0.0.1` from the sandbox. |
+| `net.hosts` | IP addresses reachable on any TCP port, over HTTPS, plain HTTP, or a `CONNECT` tunnel. For a machine you trust on your network. |
 | `desktop.gpu` | Lend the graphics card (`/dev/dri`, drivers). |
 | `desktop.wayland` | Lend the Wayland display of the host through a restricted socket (`wp_security_context_v1`): windows and input only, no screen capture, virtual keyboard or clipboard manager. Refused if the compositor lacks the protocol. |
 | `desktop.x11` | Start an X server reserved for the sandbox, displayed through Wayland. The X server of the host stays invisible. |
@@ -157,7 +158,11 @@ configuration.
 
 - Domain filtering relies on the `HTTPS_PROXY` and `HTTP_PROXY` variables. A
   program that ignores them has no network at all.
-- Only HTTPS on port 443 goes out: no plain HTTP, no SSH, no UDP.
+- For `net.domains`, only HTTPS on port 443 goes out: no plain HTTP, no SSH.
+  No UDP at all.
+- `net.hosts` also goes through the proxy. A program that cannot use an HTTP
+  proxy needs a tunnel, for example
+  `ssh -o ProxyCommand='nc -X connect -x 127.0.0.1:3128 %h %p'`.
 - An allowed domain that resolves to a private address stays reachable, so
   that services of the local network work. Addresses of the host itself
   (loopback, link-local) are always refused.

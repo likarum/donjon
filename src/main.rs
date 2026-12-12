@@ -154,6 +154,10 @@ fn show(name: &str) -> Result<i32> {
             ports.join(", ")
         }
     );
+    if !cfg.net.hosts.is_empty() {
+        let hosts: Vec<String> = cfg.net.hosts.iter().map(|ip| ip.to_string()).collect();
+        println!("  addresses          {} (any TCP port)", hosts.join(", "));
+    }
     let d = &cfg.desktop;
     let lent: Vec<&str> = [
         (d.gpu, "graphics card"),

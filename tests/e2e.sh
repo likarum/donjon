@@ -21,6 +21,11 @@ echo hello > "$t/web/index.html"
 free_port() { python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1])'; }
 declared=$(free_port)
 undeclared=$(free_port)
+# An address of this machine other than loopback stands in for a LAN host.
+lan=$(python3 -c 'import socket; s=socket.socket(socket.AF_INET, socket.SOCK_DGRAM); s.connect(("192.0.2.1", 9)); print(s.getsockname()[0])')
+lanport=$(free_port)
+python3 -m http.server -d "$t/web" --bind "$lan" "$lanport" >/dev/null 2>&1 &
+pids+=($!)
 for p in "$declared" "$undeclared"; do
     python3 -m http.server -d "$t/web" --bind 127.0.0.1 "$p" >/dev/null 2>&1 &
     pids+=($!)
@@ -41,6 +46,7 @@ cow = ["$t/disposable"]
 [net]
 domains = ["cache.nixos.org"]
 host_ports = [$declared]
+hosts = ["$lan"]
 
 [env]
 E2E = "~/x"
@@ -59,6 +65,8 @@ echo "allowed=\$(curl -s -m 20 -o /dev/null -w '%{http_code}' https://cache.nixo
 curl -s -m 20 -o /dev/null https://example.com && echo "denied=passed" || echo "denied=blocked"
 echo "port=\$(curl -s -m 10 http://127.0.0.1:$declared/)"
 curl -s -m 5 -o /dev/null http://127.0.0.1:$undeclared/ && echo "otherport=passed" || echo "otherport=blocked"
+echo "address=\$(curl -s -m 10 http://$lan:$lanport/)"
+curl -sf -m 5 -o /dev/null http://192.0.2.1/ && echo "otheraddress=passed" || echo "otheraddress=blocked"
 curl -s -m 5 -o /dev/null --noproxy '*' https://1.1.1.1 && echo "direct=passed" || echo "direct=blocked"
 (echo x >> .git/config) 2>/dev/null && echo "gitconfig=writable" || echo "gitconfig=protected"
 (touch .git/hooks/pre-commit) 2>/dev/null && echo "githooks=writable" || echo "githooks=protected"
@@ -85,6 +93,8 @@ expect "allowed=200"
 expect "denied=blocked"
 expect "port=hello"
 expect "otherport=blocked"
+expect "address=hello"
+expect "otheraddress=blocked"
 expect "direct=blocked"
 expect "gitconfig=protected"
 expect "githooks=protected"

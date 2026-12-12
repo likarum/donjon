@@ -50,6 +50,13 @@ pub struct Fs {
     pub protect_git: bool,
 }
 
+impl Net {
+    /// Whether the sandbox needs the egress proxy at all.
+    pub fn any(&self) -> bool {
+        !(self.domains.is_empty() && self.host_ports.is_empty() && self.hosts.is_empty())
+    }
+}
+
 fn yes() -> bool {
     true
 }
@@ -61,6 +68,9 @@ pub struct Net {
     pub domains: Vec<String>,
     #[serde(default)]
     pub host_ports: Vec<u16>,
+    /// IP addresses reachable on any TCP port.
+    #[serde(default)]
+    pub hosts: Vec<std::net::IpAddr>,
 }
 
 #[derive(Debug, Deserialize, Clone, PartialEq, Default)]
@@ -201,6 +211,16 @@ pub fn parse(text: &str) -> Result<Config> {
     {
         return Err(format!(
             "net.host_ports: 0 and {PROXY_PORT} (proxy port in the sandbox) are forbidden"
+        ));
+    }
+    if let Some(ip) = cfg
+        .net
+        .hosts
+        .iter()
+        .find(|ip| !crate::proxy::reachable(**ip))
+    {
+        return Err(format!(
+            "net.hosts: {ip} is an address of the host itself (use net.host_ports)"
         ));
     }
     for name in cfg.env.keys() {

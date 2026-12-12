@@ -228,7 +228,7 @@ fn gather(l: &Launch, rt: PathBuf) -> Result<(Host, Option<Child>)> {
 pub fn arguments(l: &Launch, h: &Host) -> Vec<String> {
     let env = &l.lock.env;
     let home = s(l.host_home);
-    let networked = !l.cfg.net.domains.is_empty() || !l.cfg.net.host_ports.is_empty();
+    let networked = l.cfg.net.any();
     let box_rt = format!("/run/user/{}", h.uid);
     let mut a: Vec<String> = Vec::new();
     let mut add = |items: &[&str]| a.extend(items.iter().map(|i| i.to_string()));
@@ -436,7 +436,7 @@ fn run_in(l: &Launch, p: &Paths, rt: &Path, x: &mut Option<Child>) -> Result<i32
     write("hosts", "127.0.0.1 localhost\n::1 localhost\n".into())?;
 
     let net = &l.cfg.net;
-    if !net.domains.is_empty() || !net.host_ports.is_empty() {
+    if net.any() {
         let sock = rt.join("proxy.sock");
         let listener = UnixListener::bind(&sock).map_err(|e| format!("{}: {e}", sock.display()))?;
         let log_path = p.state.join("proxy.log");
@@ -446,6 +446,7 @@ fn run_in(l: &Launch, p: &Paths, rt: &Path, x: &mut Option<Child>) -> Result<i32
             Policy {
                 domains: net.domains.clone(),
                 host_ports: net.host_ports.clone(),
+                hosts: net.hosts.clone(),
             },
             log,
         );
