@@ -15,7 +15,7 @@ donjon — bwrap sandboxes described by a TOML file
   donjon NAME            open a shell in the sandbox NAME
   donjon NAME -- CMD...  run CMD in the sandbox NAME
   donjon show NAME       what the sandbox can read, write and reach
-  donjon log NAME        domains allowed and denied in the last session
+  donjon log NAME        connections allowed and denied in the last sessions
   donjon update NAME     move nixpkgs to the latest revision of the branch
   donjon update --all    the same for every sandbox
 
@@ -191,31 +191,56 @@ fn show(name: &str) -> Result<i32> {
     Ok(0)
 }
 
+fn ago(seconds: u64) -> String {
+    match seconds {
+        s if s < 120 => format!("{s} s"),
+        s if s < 7200 => format!("{} min", s / 60),
+        s if s < 172_800 => format!("{} h", s / 3600),
+        s => format!("{} days", s / 86_400),
+    }
+}
+
 fn log(name: &str) -> Result<i32> {
     let p = config::paths(name)?;
-    let path = p.state.join("proxy.log");
-    let text = std::fs::read_to_string(&path)
-        .map_err(|_| format!("no log for {name} ({})", path.display()))?;
-    let mut groups: BTreeMap<&str, BTreeMap<&str, usize>> = BTreeMap::new();
-    for line in text.lines() {
-        if let Some((kind, rest)) = line.split_once(' ') {
-            *groups.entry(kind).or_default().entry(rest).or_default() += 1;
-        }
+    let files = config::logs(&p.state);
+    if files.is_empty() {
+        return Err(format!(
+            "no log for {name} ({})",
+            p.state.join("log").display()
+        ));
     }
-    for (kind, title) in [
-        ("DENIED", "Denied"),
-        ("FAILED", "Failed"),
-        ("OK", "Allowed"),
-    ] {
-        if let Some(entries) = groups.get(kind) {
-            println!("{title}:");
-            for (target, n) in entries {
-                println!("  {n:>4}  {target}");
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    for path in files {
+        let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("");
+        let started = stem.split('-').next().and_then(|s| s.parse::<u64>().ok());
+        match started {
+            Some(t) => println!("Session started {} ago", ago(now.saturating_sub(t))),
+            None => println!("Session {stem}"),
+        }
+        let text = std::fs::read_to_string(&path).unwrap_or_default();
+        let mut groups: BTreeMap<&str, BTreeMap<&str, usize>> = BTreeMap::new();
+        for line in text.lines() {
+            if let Some((kind, rest)) = line.split_once(' ') {
+                *groups.entry(kind).or_default().entry(rest).or_default() += 1;
             }
         }
-    }
-    if groups.is_empty() {
-        println!("No connection in the last session of {name}.");
+        for (kind, title) in [
+            ("DENIED", "Denied"),
+            ("FAILED", "Failed"),
+            ("OK", "Allowed"),
+        ] {
+            if let Some(entries) = groups.get(kind) {
+                println!("  {title}:");
+                for (target, n) in entries {
+                    println!("    {n:>4}  {target}");
+                }
+            }
+        }
+        if groups.is_empty() {
+            println!("  No connection.");
+        }
     }
     Ok(0)
 }

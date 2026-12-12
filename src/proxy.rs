@@ -99,7 +99,11 @@ fn authority(text: &str, default_port: Option<u16>) -> Option<(String, u16)> {
         Some((h, p)) if !p.contains(']') => (h, p.parse().ok()?),
         _ => (text, default_port?),
     };
-    Some((host.trim_end_matches('.').to_ascii_lowercase(), port))
+    let host = host.trim_end_matches('.').to_ascii_lowercase();
+    // The name ends up in the log the user reads in a terminal: nothing but
+    // what a host name or an IP literal is made of.
+    let plain = |c: char| c.is_ascii_lowercase() || c.is_ascii_digit() || ".-:[]".contains(c);
+    (!host.is_empty() && host.len() <= 253 && host.chars().all(plain)).then_some((host, port))
 }
 
 fn parse_request(head: &str) -> Option<Request> {
@@ -327,6 +331,19 @@ mod tests {
         assert!(!reachable("fe80::1".parse().unwrap()));
         assert!(reachable("140.82.121.3".parse().unwrap()));
         assert!(reachable("192.168.1.10".parse().unwrap()));
+    }
+
+    #[test]
+    fn only_plain_host_names_are_accepted() {
+        for bad in [
+            "\u{1b}]0;x\u{7}h:443",
+            "a\u{9b}31m.x:443",
+            "h\u{0}.x:443",
+            ":443",
+        ] {
+            assert!(parse_request(&format!("CONNECT {bad} HTTP/1.1\r\n\r\n")).is_none());
+        }
+        assert!(parse_request("CONNECT [::1]:443 HTTP/1.1\r\n\r\n").is_some());
     }
 
     #[test]

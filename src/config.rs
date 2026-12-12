@@ -159,6 +159,36 @@ pub fn paths(name: &str) -> Result<Paths> {
     })
 }
 
+const KEPT_LOGS: usize = 10;
+
+/// Proxy logs of a sandbox, oldest first. One file per session, named after
+/// its start time, so that a second launch does not erase the first.
+pub fn logs(state: &Path) -> Vec<PathBuf> {
+    let mut files: Vec<PathBuf> = std::fs::read_dir(state.join("log"))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.extension().is_some_and(|x| x == "log"))
+        .collect();
+    files.sort();
+    files
+}
+
+/// Path of the log of a new session; older logs beyond the last few are removed.
+pub fn new_log(state: &Path) -> Result<PathBuf> {
+    let dir = state.join("log");
+    std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    let old = logs(state);
+    for stale in old.iter().take(old.len().saturating_sub(KEPT_LOGS - 1)) {
+        let _ = std::fs::remove_file(stale);
+    }
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    Ok(dir.join(format!("{now:011}-{}.log", std::process::id())))
+}
+
 pub fn list() -> Result<Vec<String>> {
     let mut names: Vec<String> = match std::fs::read_dir(config_dir()?) {
         Ok(rd) => rd

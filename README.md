@@ -64,7 +64,7 @@ environment.systemPackages = [ inputs.donjon.packages.${pkgs.system}.default ];
 | `donjon NAME` | Open a shell in the sandbox `NAME`. |
 | `donjon NAME -- CMD…` | Run `CMD` in the sandbox `NAME`. |
 | `donjon show NAME` | Show what the sandbox can read, write and reach. |
-| `donjon log NAME` | List the connections allowed and denied in the last session. |
+| `donjon log NAME` | List the connections allowed and denied, for each of the last ten sessions. |
 | `donjon update NAME` | Move nixpkgs to the latest revision of the branch. |
 | `donjon update --all` | Do the same for every sandbox. |
 

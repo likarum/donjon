@@ -439,7 +439,7 @@ fn run_in(l: &Launch, p: &Paths, rt: &Path, x: &mut Option<Child>) -> Result<i32
     if net.any() {
         let sock = rt.join("proxy.sock");
         let listener = UnixListener::bind(&sock).map_err(|e| format!("{}: {e}", sock.display()))?;
-        let log_path = p.state.join("proxy.log");
+        let log_path = crate::config::new_log(&p.state)?;
         let log = File::create(&log_path).map_err(|e| format!("{}: {e}", log_path.display()))?;
         proxy::serve(
             listener,
