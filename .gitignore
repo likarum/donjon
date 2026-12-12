@@ -1,0 +1,21 @@
+# Build outputs
+/target
+/result
+/result-*
+
+# Nix and direnv
+.direnv/
+.envrc
+
+# Editors and OS
+*.swp
+*~
+.idea/
+.vscode/
+.DS_Store
+
+# Never commit secrets
+.env
+.env.*
+*.pem
+*.key

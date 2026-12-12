@@ -1,0 +1,196 @@
+# donjon
+
+Run a shell or a command inside a [bubblewrap](https://github.com/containers/bubblewrap)
+sandbox described by a single TOML file: the Nix packages available, the
+directories visible and the domains reachable. Anything not declared is denied.
+
+Linux only for now.
+
+> [!WARNING]
+> donjon is a personal project. It has not been independently audited and
+> comes with no warranty. It reduces what a program can reach; it is not a
+> guarantee of containment. Read [Limits](#limits) before you rely on it, and
+> do not use it as your only protection against code you believe is hostile.
+
+## Example
+
+`~/.config/donjon/llm.toml`:
+
+```toml
+[run]
+nixpkgs = "nixos-26.11"
+packages = ["crush", "git", "ripgrep"]
+
+[fs]
+home = "~/donjons/llm"
+rw = ["."]
+
+[net]
+domains = ["github.com", "githubusercontent.com"]
+host_ports = [8080]
+```
+
+```console
+$ cd my-project
+$ donjon llm
+[donjon llm] ~/my-project $
+```
+
+In this shell, the current project is the only host directory visible, the
+network is limited to GitHub over HTTPS and to port 8080 of the host, and `~`
+is a directory that belongs to the sandbox.
+
+[`examples/llm.toml`](examples/llm.toml) is a fuller version with Rust, Python,
+shell and network tools.
+
+## Install
+
+You need Nix with flakes enabled.
+
+```console
+$ nix profile install github:likarum/donjon
+```
+
+On NixOS, add the repository to the `inputs` of your system flake, then:
+
+```nix
+environment.systemPackages = [ inputs.donjon.packages.${pkgs.system}.default ];
+```
+
+## Commands
+
+| Command | Effect |
+|---|---|
+| `donjon NAME` | Open a shell in the sandbox `NAME`. |
+| `donjon NAME -- CMD…` | Run `CMD` in the sandbox `NAME`. |
+| `donjon show NAME` | Show what the sandbox can read, write and reach. |
+| `donjon log NAME` | List the connections allowed and denied in the last session. |
+| `donjon update NAME` | Move nixpkgs to the latest revision of the branch. |
+| `donjon update --all` | Do the same for every sandbox. |
+
+No command-line option changes what a sandbox allows: the TOML file is the
+only source.
+
+## The TOML file
+
+A sandbox `NAME` is described by `~/.config/donjon/NAME.toml`. An unknown key
+is an error.
+
+| Key | Role |
+|---|---|
+| `run.nixpkgs` | Branch or revision of `NixOS/nixpkgs`. Required. |
+| `run.packages` | Packages of the sandbox: nixpkgs attributes or expressions, such as `python3.withPackages (p: [ p.requests ])`. |
+| `run.dev` | `true` for a build environment like `nix-shell -p`: C compiler, `pkg-config` and the headers of the packages. |
+| `fs.home` | Host directory used as `~` in the sandbox. Required, created if missing. |
+| `fs.rw` | Host paths visible read-write. |
+| `fs.ro` | Host paths visible read-only. |
+| `fs.cow` | Host directories writable on the surface: writes stay in memory and vanish on exit. |
+| `fs.protect_git` | `true` by default: in a `fs.rw` path that holds a Git repository, `.git/config` and `.git/hooks` stay read-only. |
+| `net.domains` | Domains reachable over HTTPS (port 443), subdomains included. |
+| `net.host_ports` | TCP ports of the host reachable at `127.0.0.1` from the sandbox. |
+| `desktop.gpu` | Lend the graphics card (`/dev/dri`, drivers). |
+| `desktop.wayland` | Lend the Wayland display of the host through a restricted socket (`wp_security_context_v1`): windows and input only, no screen capture, virtual keyboard or clipboard manager. Refused if the compositor lacks the protocol. |
+| `desktop.x11` | Start an X server reserved for the sandbox, displayed through Wayland. The X server of the host stays invisible. |
+| `desktop.audio` | Lend sound (PipeWire, PulseAudio). |
+| `desktop.gamepads` | Lend the gamepads plugged in at launch, not keyboards or mice. |
+| `desktop.awake` | Prevent the host from sleeping while the sandbox runs. |
+| `env` | Environment variables of the sandbox. A value starting with `~/` is relative to the home. |
+
+In `fs`, `~` is the home of the host and a relative path starts from the
+directory where `donjon` is launched. Each path appears in the sandbox at the
+same place as on the host.
+
+`bashInteractive`, `coreutils` and `cacert` are always present.
+
+Every `desktop` key defaults to `false`. A game usually needs `gpu`, `wayland`
+or `x11`, `audio` and `gamepads`:
+
+```toml
+[run]
+nixpkgs = "nixos-26.11"
+packages = ["steam-run"]
+
+[fs]
+home = "~/donjons/game"
+
+[desktop]
+gpu = true
+x11 = true
+audio = true
+gamepads = true
+awake = true
+```
+
+```console
+$ donjon game -- steam-run ~/MyGame/start
+```
+
+## Package versions
+
+On the first launch, donjon resolves the nixpkgs branch, builds the packages
+and writes `NAME.lock` next to the TOML: the revision, its hash and the path
+of the environment. Later launches start without evaluating anything.
+
+- You change `run.packages`: the environment is rebuilt on the next launch, on
+  the same revision.
+- You want newer versions: `donjon update NAME`.
+- You want to go back: restore the previous `NAME.lock`.
+
+Commit the `.lock` with the `.toml`: it is what gives the same sandbox on
+another machine.
+
+## What the sandbox cannot see
+
+- **Your files**: only `/nix/store`, the home of the sandbox and the declared
+  paths exist. Your real home, `/etc` and other disks are absent.
+- **Your environment**: host variables are not passed on (tokens,
+  `SSH_AUTH_SOCK`, D-Bus session).
+- **The network**: the sandbox has no network interface. Its only way out is a
+  proxy run by donjon, outside the sandbox, which applies `net.domains` and
+  `net.host_ports`. Nothing listening inside the sandbox is reachable from the
+  host or the local network.
+
+donjon refuses to start if a writable path covers your home or donjon's own
+configuration.
+
+## Limits
+
+- Domain filtering relies on the `HTTPS_PROXY` and `HTTP_PROXY` variables. A
+  program that ignores them has no network at all.
+- Only HTTPS on port 443 goes out: no plain HTTP, no SSH, no UDP.
+- An allowed domain that resolves to a private address stays reachable, so
+  that services of the local network work. Addresses of the host itself
+  (loopback, link-local) are always refused.
+- A writable project is trusted by the host afterwards: whatever the sandbox
+  writes there (`.envrc`, `flake.nix`, `Makefile`, source code) runs when you
+  run it. `fs.protect_git` only blocks the two simplest ways to make `git`
+  itself run a command on the host; it does not cover a `.git/commondir` file
+  or a crafted submodule. Mount `.git` with `fs.ro` if the sandbox does not
+  need to commit.
+- `/nix/store` is readable in full.
+- What `desktop` lends is a real opening. With `wayland = true` the sandbox
+  talks to the compositor of the host; which protocols remain on the
+  restricted socket is the compositor's decision. With `audio = true` it can
+  also record the microphone. With `gpu = true` it talks to the kernel
+  graphics driver.
+- The sandbox has neither systemd nor a D-Bus bus. `systemd-run` is replaced
+  by a command that runs in place, without a unit or resource limits.
+- `desktop.x11` and `desktop.awake` need a Wayland session and
+  `systemd-inhibit` on the host.
+- donjon does not protect against a flaw in the kernel or in bubblewrap.
+
+## Develop
+
+```console
+$ nix develop
+$ cargo test
+$ cargo build && tests/e2e.sh
+```
+
+`tests/e2e.sh` starts a real sandbox and checks what it can read, write
+and reach; it needs Nix and Internet access.
+
+## License
+
+Licensed under either of [Apache License, Version 2.0](LICENSE-APACHE) or
+[MIT license](LICENSE-MIT), at your option.

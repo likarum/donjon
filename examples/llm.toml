@@ -1,0 +1,29 @@
+# A local coding agent: it sees only the current project, reaches only GitHub
+# and talks to the model server on the host (llama-server, port 8080).
+# Copy to ~/.config/donjon/llm.toml, then: cd my-project && donjon llm
+
+[run]
+nixpkgs = "nixos-26.11"
+# C compiler and headers: Rust needs them to link.
+dev = true
+packages = [
+  "crush", "git", "ripgrep",
+  # Rust
+  "cargo", "rustc", "clippy", "rustfmt", "rust-analyzer",
+  # Python
+  "python3", "uv", "ruff",
+  # shell
+  "shellcheck", "shfmt", "gnugrep", "gnused", "gawk", "findutils", "diffutils",
+  "jq", "fd", "tree", "less", "which", "file", "gnutar", "gzip", "unzip", "procps",
+  # network
+  "curl", "wget", "openssl", "netcat-openbsd", "iproute2", "socat",
+]
+
+[fs]
+home = "~/donjons/llm"
+rw = ["."]
+
+[net]
+# Without crates.io and pypi.org, cargo and uv cannot download dependencies.
+domains = ["github.com", "githubusercontent.com"]
+host_ports = [8080]
