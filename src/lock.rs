@@ -79,6 +79,11 @@ pub fn wanted(cfg: &Config) -> Vec<String> {
         // Font configuration and DejaVu: without them, no text.
         v.push("fontconfig.out".into());
     }
+    if !cfg.net.hosts.is_empty() {
+        // Sends the plain TCP connections of dynamically linked programs
+        // through the proxy: "any port" has to work for ssh or a raw socket.
+        v.push("proxychains-ng".into());
+    }
     v
 }
 

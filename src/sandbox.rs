@@ -383,6 +383,17 @@ pub fn arguments(l: &Launch, h: &Host) -> Vec<String> {
         for k in ["NO_PROXY", "no_proxy"] {
             add(&["--setenv", k, "127.0.0.1,localhost"]);
         }
+        if !l.cfg.net.hosts.is_empty() {
+            let conf = format!("{BOX_RUN}/proxychains.conf");
+            add(&["--ro-bind", &s(&h.rt.join("proxychains.conf")), &conf]);
+            add(&["--setenv", "PROXYCHAINS_CONF_FILE", &conf]);
+            add(&["--setenv", "PROXYCHAINS_QUIET_MODE", "1"]);
+            add(&[
+                "--setenv",
+                "LD_PRELOAD",
+                &format!("{env}/lib/libproxychains4.so"),
+            ]);
+        }
         let sock = format!("{BOX_RUN}/proxy.sock");
         add(&["--ro-bind", &s(&h.rt.join("proxy.sock")), &sock]);
         add(&["--", &me, "__bridge", &sock, &PROXY_PORT.to_string()]);
@@ -434,6 +445,13 @@ fn run_in(l: &Launch, p: &Paths, rt: &Path, x: &mut Option<Child>) -> Result<i32
     write("passwd", format!("{user}:x:{uid}:{gid}::{home}:/bin/sh\n"))?;
     write("group", format!("{user}:x:{gid}:\n"))?;
     write("hosts", "127.0.0.1 localhost\n::1 localhost\n".into())?;
+    write(
+        "proxychains.conf",
+        format!(
+            "strict_chain\nquiet_mode\nproxy_dns\nlocalnet 127.0.0.0/255.0.0.0\n\
+             [ProxyList]\nhttp 127.0.0.1 {PROXY_PORT}\n"
+        ),
+    )?;
 
     let net = &l.cfg.net;
     if net.any() {
