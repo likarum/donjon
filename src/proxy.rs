@@ -181,17 +181,27 @@ fn dial(verdict: &Verdict, host: &str, port: u16) -> Result<TcpStream, String> {
     Err(last)
 }
 
-type Log = Arc<Mutex<File>>;
+/// Log of a session, shared by the proxy threads and the launcher.
+pub type Log = Arc<Mutex<File>>;
 
-fn log(log: &Log, line: String) {
+pub fn open_log(file: File) -> Log {
+    Arc::new(Mutex::new(file))
+}
+
+/// One line of the session log, stamped with the current time (seconds since
+/// the epoch). `donjon log` reads it back.
+pub fn note(log: &Log, line: &str) {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
     if let Ok(mut f) = log.lock() {
-        let _ = writeln!(f, "{line}");
+        let _ = writeln!(f, "{now} {line}");
     }
 }
 
 fn handle(mut client: UnixStream, policy: &Policy, lg: &Log) {
     let Some(request) = read_head(&mut client).as_deref().and_then(parse_request) else {
-        log(lg, "DENIED ? (neither CONNECT nor plain HTTP)".into());
+        note(lg, "DENIED ? (neither CONNECT nor plain HTTP)");
         let _ = client.write_all(b"HTTP/1.1 405 Method Not Allowed\r\n\r\n");
         return;
     };
@@ -204,19 +214,19 @@ fn handle(mut client: UnixStream, policy: &Policy, lg: &Log) {
         v => v,
     };
     if let Verdict::Refuse(why) = verdict {
-        log(lg, format!("DENIED {host}:{port} ({why})"));
+        note(lg, &format!("DENIED {host}:{port} ({why})"));
         let _ = client.write_all(b"HTTP/1.1 403 Forbidden\r\n\r\n");
         return;
     }
     let mut upstream = match dial(&verdict, &host, port) {
         Ok(s) => s,
         Err(e) => {
-            log(lg, format!("FAILED {host}:{port} ({e})"));
+            note(lg, &format!("FAILED {host}:{port} ({e})"));
             let _ = client.write_all(b"HTTP/1.1 502 Bad Gateway\r\n\r\n");
             return;
         }
     };
-    log(lg, format!("OK {host}:{port}"));
+    note(lg, &format!("OK {host}:{port}"));
     let started = match &request.forward {
         Some(head) => upstream.write_all(head.as_bytes()),
         None => client.write_all(b"HTTP/1.1 200 Connection established\r\n\r\n"),
@@ -238,9 +248,8 @@ fn handle(mut client: UnixStream, policy: &Policy, lg: &Log) {
 }
 
 /// Serves the connections of the sandbox until the process exits.
-pub fn serve(listener: UnixListener, policy: Policy, log_file: File) {
+pub fn serve(listener: UnixListener, policy: Policy, lg: Log) {
     let policy = Arc::new(policy);
-    let lg: Log = Arc::new(Mutex::new(log_file));
     std::thread::spawn(move || {
         for client in listener.incoming().flatten() {
             let (policy, lg) = (policy.clone(), lg.clone());
@@ -380,7 +389,7 @@ mod tests {
                 host_ports: vec![port],
                 hosts: vec![],
             },
-            File::create(&logp).unwrap(),
+            open_log(File::create(&logp).unwrap()),
         );
 
         let (status, mut s) = ask(&sock, &format!("127.0.0.1:{port}"));
@@ -394,8 +403,12 @@ mod tests {
         assert!(ask(&sock, "example.com:443").0.contains("403"));
 
         let log = std::fs::read_to_string(&logp).unwrap();
-        assert!(log.contains(&format!("OK 127.0.0.1:{port}")));
-        assert!(log.contains("DENIED example.com:443"));
+        assert!(log.contains(&format!(" OK 127.0.0.1:{port}\n")));
+        assert!(log.contains(" DENIED example.com:443 ("));
+        // Every line starts with its time.
+        assert!(log
+            .lines()
+            .all(|l| l.split(' ').next().unwrap().parse::<u64>().is_ok()));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

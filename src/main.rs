@@ -1,5 +1,6 @@
 mod bridge;
 mod config;
+mod journal;
 mod lock;
 mod proxy;
 mod sandbox;
@@ -7,7 +8,6 @@ mod shim;
 mod wayland;
 
 use config::Result;
-use std::collections::BTreeMap;
 
 const USAGE: &str = "\
 donjon — bwrap sandboxes described by a TOML file
@@ -18,6 +18,7 @@ donjon — bwrap sandboxes described by a TOML file
   donjon launcher NAME   write the menu entry declared in [launcher]
   donjon show NAME       what the sandbox can read, write and reach
   donjon log NAME        connections allowed and denied in the last sessions
+  donjon log NAME --detail   every connection, in order
   donjon update NAME     move nixpkgs to the latest revision of the branch
   donjon update --all    the same for every sandbox
 
@@ -65,7 +66,8 @@ fn dispatch(args: &[String]) -> Result<i32> {
         [] | ["help"] | ["-h"] | ["--help"] => usage(),
         ["__bridge", ..] => bridge::run(&args[1..]),
         ["show", name] => show(name),
-        ["log", name] => log(name),
+        ["log", name] => log(name, false),
+        ["log", name, "--detail"] => log(name, true),
         ["update", "--all"] => {
             for name in config::list()? {
                 update(&name)?;
@@ -238,6 +240,16 @@ fn show(name: &str) -> Result<i32> {
         let hosts: Vec<String> = cfg.net.hosts.iter().map(|ip| ip.to_string()).collect();
         println!("  addresses          {} (any TCP port)", hosts.join(", "));
     }
+    if cfg.net.log_all {
+        println!("  logged             every TCP connection attempt (donjon log {name})");
+    }
+    if cfg.net.record {
+        println!(
+            "  recorded           content of the HTTPS exchanges, decrypted in the sandbox\n\
+             \x20                    ({})",
+            config::record_dir(&p.state).display()
+        );
+    }
     let d = &cfg.desktop;
     let lent: Vec<&str> = [
         (d.gpu, "graphics card"),
@@ -271,16 +283,7 @@ fn show(name: &str) -> Result<i32> {
     Ok(0)
 }
 
-fn ago(seconds: u64) -> String {
-    match seconds {
-        s if s < 120 => format!("{s} s"),
-        s if s < 7200 => format!("{} min", s / 60),
-        s if s < 172_800 => format!("{} h", s / 3600),
-        s => format!("{} days", s / 86_400),
-    }
-}
-
-fn log(name: &str) -> Result<i32> {
+fn log(name: &str, detail: bool) -> Result<i32> {
     let p = config::paths(name)?;
     let files = config::logs(&p.state);
     if files.is_empty() {
@@ -292,35 +295,27 @@ fn log(name: &str) -> Result<i32> {
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_secs());
-    for path in files {
-        let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("");
-        let started = stem.split('-').next().and_then(|s| s.parse::<u64>().ok());
-        match started {
-            Some(t) => println!("Session started {} ago", ago(now.saturating_sub(t))),
-            None => println!("Session {stem}"),
-        }
-        let text = std::fs::read_to_string(&path).unwrap_or_default();
-        let mut groups: BTreeMap<&str, BTreeMap<&str, usize>> = BTreeMap::new();
-        for line in text.lines() {
-            if let Some((kind, rest)) = line.split_once(' ') {
-                *groups.entry(kind).or_default().entry(rest).or_default() += 1;
+    let sessions: Vec<journal::Session> = files
+        .iter()
+        .map(|path| {
+            // Log files are named START-PID.log.
+            let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("");
+            let mut parts = stem.split('-');
+            let started = parts.next().and_then(|s| s.parse::<u64>().ok());
+            let pid = parts.next().and_then(|s| s.parse::<u32>().ok());
+            let record = config::recording(&p.state, path);
+            journal::Session {
+                started,
+                text: std::fs::read_to_string(path).unwrap_or_default(),
+                alive: pid
+                    .is_some_and(|pid| std::path::Path::new(&format!("/proc/{pid}")).exists()),
+                record: record.exists().then_some(record),
             }
-        }
-        for (kind, title) in [
-            ("DENIED", "Denied"),
-            ("FAILED", "Failed"),
-            ("OK", "Allowed"),
-        ] {
-            if let Some(entries) = groups.get(kind) {
-                println!("  {title}:");
-                for (target, n) in entries {
-                    println!("    {n:>4}  {target}");
-                }
-            }
-        }
-        if groups.is_empty() {
-            println!("  No connection.");
-        }
-    }
+        })
+        .collect();
+    print!(
+        "{}",
+        journal::render(&sessions, now, &journal::Clock::local(), detail)
+    );
     Ok(0)
 }
