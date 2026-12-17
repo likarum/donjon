@@ -67,6 +67,7 @@ environment.systemPackages = [ inputs.donjon.packages.${pkgs.system}.default ];
 | `donjon launcher NAME` | Write the menu entry declared in `[launcher]`, or remove it if the section is gone. |
 | `donjon show NAME` | Show what the sandbox can read, write and reach. |
 | `donjon log NAME` | List the connections allowed and denied, for each of the last ten sessions. |
+| `donjon log NAME --detail` | List every connection of those sessions, in order, with its time. |
 | `donjon update NAME` | Move nixpkgs to the latest revision of the branch. |
 | `donjon update --all` | Do the same for every sandbox. |
 
@@ -92,6 +93,8 @@ is an error.
 | `net.domains` | Domains reachable over HTTPS (port 443), subdomains included. |
 | `net.host_ports` | TCP ports of the host reachable at `127.0.0.1` from the sandbox. |
 | `net.hosts` | IP addresses reachable on any TCP port. For a machine you trust on your network. |
+| `net.log_all` | `true` to log every TCP connection attempt, including those of programs that ignore the proxy variables. Opens nothing. |
+| `net.record` | `true` to record the content of the HTTPS exchanges. Opens nothing; see [Watching a program](#watching-a-program). |
 | `desktop.gpu` | Lend the graphics card (`/dev/dri`, drivers). |
 | `desktop.wayland` | Lend the Wayland display of the host through a restricted socket (`wp_security_context_v1`): windows and input only, no screen capture, virtual keyboard or clipboard manager. Refused if the compositor lacks the protocol. |
 | `desktop.x11` | Start an X server reserved for the sandbox, displayed through Wayland. The X server of the host stays invisible. |
@@ -141,6 +144,68 @@ $ donjon launcher game   # adds it to the application menu
 `donjon launcher` writes `~/.local/share/applications/donjon-NAME.desktop`,
 which runs `donjon NAME`. Started from a menu, donjon has no terminal: build
 progress and errors are shown as desktop notifications (`notify-send`).
+
+## Watching a program
+
+`donjon log NAME` shows where a sandbox tried to connect. Each session has its
+start time, its duration, its command and how it ended; each target has the
+time of its first and last attempt:
+
+```console
+$ donjon log game
+── Session 1 of 2 ── 2026-12-17 10:36:44 ── 55 s ── exit 0
+  command    steam-run /home/me/MyGame/start
+  Denied
+    10:36:46                1  telemetry.example.net:443 (domain not in the list)
+  Allowed
+    10:36:45 → 10:37:31    14  api.example.com:443
+
+── Session 2 of 2 ── 2026-12-17 10:42:12 ── 3 min 10 s ── running
+  command    steam-run /home/me/MyGame/start
+  No connection.
+```
+
+Two keys of `[net]` show more. Neither opens anything: what is not in
+`net.domains`, `net.host_ports` or `net.hosts` stays denied.
+
+- `log_all = true` sends the plain TCP connections of the programs to the
+  proxy too, with [proxychains-ng](https://github.com/rofl0r/proxychains-ng).
+  Without it, a program that ignores `HTTPS_PROXY` fails without a trace; with
+  it, the attempt is in the log with the name it asked for. It does not apply
+  to statically linked programs.
+- `record = true` starts [mitmproxy](https://mitmproxy.org) in the sandbox,
+  between the programs and the proxy. The decrypted requests and answers of
+  each session go to a file that `donjon log` names. A request to a denied
+  domain is recorded as well, then denied.
+
+To read the recording of a session, use the tools of mitmproxy from the
+sandbox, where the recordings are in `/run/donjon/record`:
+
+```console
+$ donjon game -- mitmdump -n -r /run/donjon/record/SESSION.mitm --flow-detail 2
+$ donjon game -- mitmproxy -n -r /run/donjon/record/SESSION.mitm
+```
+
+`record` is for the time of an analysis, not for everyday use:
+
+- The recordings hold passwords, tokens and cookies in the clear. They stay
+  in `~/.local/state/donjon/NAME/record`, readable by you only, and leave with
+  the log of their session (the last ten are kept).
+- The programs are told to trust the certificate authority of the recorder
+  (`SSL_CERT_FILE`, `CURL_CA_BUNDLE`, `REQUESTS_CA_BUNDLE`, `GIT_SSL_CAINFO`,
+  `NODE_EXTRA_CA_CERTS`). A program with its own list of authorities or a
+  pinned certificate refuses the connection; the authority to add by hand is
+  `/run/donjon/record/ca/mitmproxy-ca-cert.pem`.
+- The recorder runs in the sandbox: a program that wants to hide from it can
+  talk to the proxy directly, or read the earlier recordings. The proxy
+  outside the sandbox stays the one that decides what goes out.
+- Only what goes through the proxy variables is recorded. The connections
+  redirected by `log_all` and the plain TCP connections to the `net.hosts`
+  addresses reach the proxy directly: they are in the log, without their
+  content.
+- The recorder answers a connection before the proxy is asked: a program sees
+  a denied domain as a server that answers with an error, and a connection on
+  which the program sends nothing is not in the log.
 
 ## Package versions
 

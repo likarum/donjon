@@ -113,6 +113,9 @@ expect "shim=in-place"
 log=$("$donjon" log e2e)
 echo "$log"
 grep -q "example.com:443" <<<"$log" || { echo "FAILED: denial not logged" >&2; failed=1; }
+grep -q "^── Session 1 of 1 ── 20.* ── exit 0$" <<<"$log" || { echo "FAILED: session header" >&2; failed=1; }
+grep -Eq "^    [0-9]{2}:[0-9]{2}:[0-9]{2} .* example.com:443 " <<<"$log" || { echo "FAILED: time of the denial" >&2; failed=1; }
+"$donjon" log e2e --detail | grep -Eq "^    [0-9:]{8}  DENIED  192.0.2.1:80 " || { echo "FAILED: detailed log" >&2; failed=1; }
 "$donjon" show e2e
 
 [[ $(cd "$t/work" && "$donjon" e2e -- sh -c 'echo command-$DONJON') == command-e2e ]] ||

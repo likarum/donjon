@@ -1,4 +1,4 @@
-use crate::config::{Config, Mounts, Paths, Result, PROXY_PORT};
+use crate::config::{Config, Mounts, Paths, Result, PROXY_PORT, RECORD_PORT};
 use crate::lock::Lock;
 use crate::proxy::{self, Policy};
 use std::collections::BTreeMap;
@@ -67,6 +67,9 @@ pub struct Host {
     pub env: Vec<(String, String)>,
     /// Descriptors to keep open while the sandbox runs.
     pub keep: Vec<std::os::fd::OwnedFd>,
+    /// With `net.record`: the host directory of the recordings and the file
+    /// name of this session.
+    pub record: Option<(PathBuf, String)>,
 }
 
 fn existing(paths: &[&str]) -> Vec<PathBuf> {
@@ -369,7 +372,14 @@ pub fn arguments(l: &Launch, h: &Host) -> Vec<String> {
     .map(String::as_str)
     .collect();
     if networked {
-        let proxy_url = format!("http://127.0.0.1:{PROXY_PORT}");
+        // With a recorder, the programs talk to it; it talks to the proxy.
+        let record = h.record.as_ref();
+        let port = if record.is_some() {
+            RECORD_PORT
+        } else {
+            PROXY_PORT
+        };
+        let proxy_url = format!("http://127.0.0.1:{port}");
         for k in [
             "HTTPS_PROXY",
             "https_proxy",
@@ -383,7 +393,7 @@ pub fn arguments(l: &Launch, h: &Host) -> Vec<String> {
         for k in ["NO_PROXY", "no_proxy"] {
             add(&["--setenv", k, "127.0.0.1,localhost"]);
         }
-        if !l.cfg.net.hosts.is_empty() {
+        if l.cfg.net.preload() {
             let conf = format!("{BOX_RUN}/proxychains.conf");
             add(&["--ro-bind", &s(&h.rt.join("proxychains.conf")), &conf]);
             add(&["--setenv", "PROXYCHAINS_CONF_FILE", &conf]);
@@ -396,9 +406,29 @@ pub fn arguments(l: &Launch, h: &Host) -> Vec<String> {
         }
         let sock = format!("{BOX_RUN}/proxy.sock");
         add(&["--ro-bind", &s(&h.rt.join("proxy.sock")), &sock]);
+        let record_dir = format!("{BOX_RUN}/record");
+        if let Some((dir, _)) = record {
+            add(&["--bind", &s(dir), &record_dir]);
+            // The only certificates the programs will see are the recorder's.
+            let authority = format!("{record_dir}/{}", crate::bridge::AUTHORITY);
+            for k in [
+                "SSL_CERT_FILE",
+                "NIX_SSL_CERT_FILE",
+                "CURL_CA_BUNDLE",
+                "REQUESTS_CA_BUNDLE",
+                "GIT_SSL_CAINFO",
+                "NODE_EXTRA_CA_CERTS",
+            ] {
+                add(&["--setenv", k, &authority]);
+            }
+        }
         add(&["--", &me, "__bridge", &sock, &PROXY_PORT.to_string()]);
         for p in &l.cfg.net.host_ports {
             add(&[&p.to_string()]);
+        }
+        if let Some((_, file)) = record {
+            // The recorder checks the real servers against the usual bundle.
+            add(&["--record", &format!("{record_dir}/{file}"), &ca]);
         }
     }
     add(&["--"]);
@@ -433,7 +463,7 @@ pub fn run(l: &Launch, p: &Paths) -> Result<i32> {
 }
 
 fn run_in(l: &Launch, p: &Paths, rt: &Path, x: &mut Option<Child>) -> Result<i32> {
-    let (h, child) = gather(l, rt.to_path_buf())?;
+    let (mut h, child) = gather(l, rt.to_path_buf())?;
     *x = child;
     let gid = std::fs::metadata("/proc/self")
         .map_err(|e| e.to_string())?
@@ -445,20 +475,31 @@ fn run_in(l: &Launch, p: &Paths, rt: &Path, x: &mut Option<Child>) -> Result<i32
     write("passwd", format!("{user}:x:{uid}:{gid}::{home}:/bin/sh\n"))?;
     write("group", format!("{user}:x:{gid}:\n"))?;
     write("hosts", "127.0.0.1 localhost\n::1 localhost\n".into())?;
-    write(
-        "proxychains.conf",
-        format!(
-            "strict_chain\nquiet_mode\nproxy_dns\nlocalnet 127.0.0.0/255.0.0.0\n\
-             [ProxyList]\nhttp 127.0.0.1 {PROXY_PORT}\n"
-        ),
-    )?;
+    write("proxychains.conf", proxychains_conf())?;
 
     let net = &l.cfg.net;
+    let mut session = None;
     if net.any() {
         let sock = rt.join("proxy.sock");
         let listener = UnixListener::bind(&sock).map_err(|e| format!("{}: {e}", sock.display()))?;
         let log_path = crate::config::new_log(&p.state)?;
-        let log = File::create(&log_path).map_err(|e| format!("{}: {e}", log_path.display()))?;
+        let log = proxy::open_log(
+            File::create(&log_path).map_err(|e| format!("{}: {e}", log_path.display()))?,
+        );
+        proxy::note(&log, &format!("START {}", printable(l.command)));
+        if net.record {
+            // Recordings hold passwords and tokens in the clear.
+            let dir = crate::config::record_dir(&p.state);
+            std::fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(&dir)
+                .map_err(|e| format!("{}: {e}", dir.display()))?;
+            let file = crate::config::recording(&p.state, &log_path);
+            let name = file.file_name().unwrap_or_default().to_string_lossy();
+            h.record = Some((dir, name.into_owned()));
+        }
+        session = Some(log.clone());
         proxy::serve(
             listener,
             Policy {
@@ -485,7 +526,40 @@ fn run_in(l: &Launch, p: &Paths, rt: &Path, x: &mut Option<Child>) -> Result<i32
         .args(&args)
         .status()
         .map_err(|e| format!("{bwrap}: {e}"))?;
-    Ok(status.code().unwrap_or(1))
+    let code = status.code().unwrap_or(1);
+    if let Some(log) = &session {
+        proxy::note(log, &format!("END {code}"));
+    }
+    Ok(code)
+}
+
+/// Configuration of proxychains-ng, which carries the connections that ignore
+/// the proxy variables. It always points at the policy proxy, never at the
+/// recorder: the recorder is an HTTP proxy, not a TCP relay, and raw
+/// connections (`net.hosts`, on any port) would not survive it. They are
+/// logged, but not recorded.
+fn proxychains_conf() -> String {
+    format!(
+        "strict_chain\nquiet_mode\nproxy_dns\nlocalnet 127.0.0.0/255.0.0.0\n\
+         [ProxyList]\nhttp 127.0.0.1 {PROXY_PORT}\n"
+    )
+}
+
+/// The command of a session, for its log: one line, without anything a
+/// terminal would interpret. A line cut short ends in `…`.
+fn printable(command: &[String]) -> String {
+    if command.is_empty() {
+        return "shell".into();
+    }
+    let line: String = command
+        .join(" ")
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    match line.char_indices().nth(200) {
+        Some((i, _)) => format!("{}…", &line[..i]),
+        None => line,
+    }
 }
 
 #[cfg(test)]
@@ -656,6 +730,105 @@ mod tests {
                 "test"
             ]
         ));
+    }
+
+    #[test]
+    fn log_all_preloads_the_proxy_library_without_opening_anything() {
+        let a = launch_args("[net]\nlog_all=true\n", "/work/p", &[], host());
+        assert!(has(
+            &a,
+            &[
+                "--setenv",
+                "LD_PRELOAD",
+                "/nix/store/env/lib/libproxychains4.so"
+            ]
+        ));
+        assert!(has(
+            &a,
+            &["__bridge", "/run/donjon/proxy.sock", "3128", "--"]
+        ));
+    }
+
+    #[test]
+    fn a_recorder_stands_between_the_programs_and_the_proxy() {
+        let h = Host {
+            record: Some(("/state/t/record".into(), "1-2.mitm".into())),
+            ..host()
+        };
+        let a = launch_args("[net]\nrecord=true\n", "/work/p", &[], h);
+        assert!(has(
+            &a,
+            &["--bind", "/state/t/record", "/run/donjon/record"]
+        ));
+        assert!(has(
+            &a,
+            &["--setenv", "HTTPS_PROXY", "http://127.0.0.1:3129"]
+        ));
+        let authority = "/run/donjon/record/ca/mitmproxy-ca-cert.pem";
+        let pos = |v: &str| {
+            a.windows(3)
+                .rposition(|w| w == ["--setenv", "SSL_CERT_FILE", v])
+        };
+        assert!(pos(authority) > pos("/nix/store/env/etc/ssl/certs/ca-bundle.crt"));
+        assert!(has(&a, &["--setenv", "NODE_EXTRA_CA_CERTS", authority]));
+        assert!(has(
+            &a,
+            &[
+                "__bridge",
+                "/run/donjon/proxy.sock",
+                "3128",
+                "--record",
+                "/run/donjon/record/1-2.mitm",
+                "/nix/store/env/etc/ssl/certs/ca-bundle.crt",
+                "--",
+                "/nix/store/env/bin/bash"
+            ]
+        ));
+    }
+
+    #[test]
+    fn the_recorder_stays_out_of_the_raw_connections() {
+        let h = Host {
+            record: Some(("/state/t/record".into(), "1-2.mitm".into())),
+            ..host()
+        };
+        let a = launch_args(
+            "[net]\nrecord=true\nhosts=[\"198.51.100.7\"]\n",
+            "/work/p",
+            &[],
+            h,
+        );
+        // What honours the proxy variables goes through the recorder.
+        assert!(has(
+            &a,
+            &["--setenv", "HTTPS_PROXY", "http://127.0.0.1:3129"]
+        ));
+        assert!(has(
+            &a,
+            &[
+                "--setenv",
+                "LD_PRELOAD",
+                "/nix/store/env/lib/libproxychains4.so"
+            ]
+        ));
+        // What proxychains carries reaches the policy proxy directly.
+        let conf = proxychains_conf();
+        assert!(conf.contains("http 127.0.0.1 3128\n"));
+        assert!(!conf.contains("3129"));
+        assert!(conf.starts_with("strict_chain\nquiet_mode\nproxy_dns\n"));
+    }
+
+    #[test]
+    fn the_logged_command_is_one_plain_line() {
+        assert_eq!(printable(&[]), "shell");
+        assert_eq!(
+            printable(&["a".to_string(), "b\u{1b}[31m\nc".to_string()]),
+            "a b [31m c"
+        );
+        let long = printable(&["x".repeat(250)]);
+        assert_eq!(long.chars().count(), 201);
+        assert!(long.ends_with('…'));
+        assert_eq!(printable(&["y".repeat(200)]), "y".repeat(200));
     }
 
     #[test]

@@ -6,6 +6,8 @@ pub type Result<T> = std::result::Result<T, String>;
 
 /// Port of the sandbox where the egress proxy listens.
 pub const PROXY_PORT: u16 = 3128;
+/// Port of the sandbox where the recorder listens (`net.record`).
+pub const RECORD_PORT: u16 = 3129;
 
 const RESERVED: [&str; 5] = ["update", "show", "log", "launcher", "help"];
 
@@ -67,6 +69,14 @@ impl Net {
     /// Whether the sandbox needs the egress proxy at all.
     pub fn any(&self) -> bool {
         !(self.domains.is_empty() && self.host_ports.is_empty() && self.hosts.is_empty())
+            || self.log_all
+            || self.record
+    }
+
+    /// Whether plain TCP connections are sent to the proxy too (preloaded
+    /// proxychains-ng): to reach `hosts` on any port, or to log every attempt.
+    pub fn preload(&self) -> bool {
+        !self.hosts.is_empty() || self.log_all
     }
 }
 
@@ -84,6 +94,15 @@ pub struct Net {
     /// IP addresses reachable on any TCP port.
     #[serde(default)]
     pub hosts: Vec<std::net::IpAddr>,
+    /// Log every TCP connection attempt, including those of programs that
+    /// ignore the proxy variables. Grants nothing.
+    #[serde(default)]
+    pub log_all: bool,
+    /// Record the content of the HTTPS exchanges: mitmproxy runs in the
+    /// sandbox, in front of the proxy. Grants nothing, but the programs of
+    /// the sandbox are told to trust its certificate authority.
+    #[serde(default)]
+    pub record: bool,
 }
 
 #[derive(Debug, Deserialize, Clone, PartialEq, Default)]
@@ -196,13 +215,27 @@ pub fn logs(state: &Path) -> Vec<PathBuf> {
     files
 }
 
-/// Path of the log of a new session; older logs beyond the last few are removed.
+/// Where the recordings of a sandbox are kept (`net.record`), one per session,
+/// next to the certificate authority of its recorder.
+pub fn record_dir(state: &Path) -> PathBuf {
+    state.join("record")
+}
+
+/// Recording that goes with a session log: same name, in `record_dir`.
+pub fn recording(state: &Path, log: &Path) -> PathBuf {
+    let stem = log.file_stem().unwrap_or_default();
+    record_dir(state).join(stem).with_extension("mitm")
+}
+
+/// Path of the log of a new session; older logs beyond the last few are
+/// removed, with their recordings.
 pub fn new_log(state: &Path) -> Result<PathBuf> {
     let dir = state.join("log");
     std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     let old = logs(state);
     for stale in old.iter().take(old.len().saturating_sub(KEPT_LOGS - 1)) {
         let _ = std::fs::remove_file(stale);
+        let _ = std::fs::remove_file(recording(state, stale));
     }
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -273,10 +306,10 @@ pub fn parse(text: &str) -> Result<Config> {
         .net
         .host_ports
         .iter()
-        .any(|&p| p == 0 || p == PROXY_PORT)
+        .any(|&p| p == 0 || p == PROXY_PORT || p == RECORD_PORT)
     {
         return Err(format!(
-            "net.host_ports: 0 and {PROXY_PORT} (proxy port in the sandbox) are forbidden"
+            "net.host_ports: 0, {PROXY_PORT} and {RECORD_PORT} (proxy ports in the sandbox) are forbidden"
         ));
     }
     if let Some(ip) = cfg
