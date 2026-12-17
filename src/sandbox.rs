@@ -119,24 +119,55 @@ fn gamepads() -> Vec<PathBuf> {
     out
 }
 
+/// A display left behind by a server that was killed is not older than this
+/// when its files are removed: a server that is starting has a lock before
+/// it listens.
+const STALE_DISPLAY: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Whether display `n` can be taken, under `tmp` (`/tmp`). A server killed
+/// with its sandbox leaves its socket and its lock: they are removed, so
+/// that the numbers do not run away until the next reboot.
+fn display_free(tmp: &Path, n: u32, stale_after: std::time::Duration) -> bool {
+    let sock = tmp.join(format!(".X11-unix/X{n}"));
+    let lock = tmp.join(format!(".X{n}-lock"));
+    if std::os::unix::net::UnixStream::connect(&sock).is_ok() {
+        return false;
+    }
+    let gone = |p: &Path| match std::fs::symlink_metadata(p) {
+        Err(_) => true,
+        Ok(md) => {
+            md.modified()
+                .ok()
+                .and_then(|t| t.elapsed().ok())
+                .is_some_and(|age| age >= stale_after)
+                && std::fs::remove_file(p).is_ok()
+        }
+    };
+    gone(&lock) && gone(&sock)
+}
+
 /// X server reserved for the sandbox: its windows are displayed through
 /// Wayland, and the X server of the host (keyboard, clipboard of other apps)
 /// stays out of reach.
+///
+/// It runs under bwrap, in a PID namespace tied to this process: however
+/// donjon ends, killed included, the server and Xwayland end with it.
 fn start_x(env: &str) -> Result<(Child, u32)> {
     let mut n = 50;
-    while Path::new(&format!("/tmp/.X11-unix/X{n}")).exists()
-        || Path::new(&format!("/tmp/.X{n}-lock")).exists()
-    {
+    while !display_free(Path::new("/tmp"), n, STALE_DISPLAY) {
         n += 1;
     }
     let program = format!("{env}/bin/xwayland-satellite");
-    let mut child = Command::new(&program)
+    let bwrap = bwrap_program();
+    let mut child = Command::new(&bwrap)
+        .args(["--dev-bind", "/", "/", "--proc", "/proc"])
+        .args(["--unshare-pid", "--die-with-parent", "--", &program])
         .arg(format!(":{n}"))
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
-        .map_err(|e| format!("{program}: {e}"))?;
+        .map_err(|e| format!("{bwrap}: {e}"))?;
     let sock = format!("/tmp/.X11-unix/X{n}");
     for _ in 0..50 {
         if std::fs::metadata(&sock).is_ok_and(|m| m.file_type().is_socket()) {
@@ -145,6 +176,7 @@ fn start_x(env: &str) -> Result<(Child, u32)> {
         std::thread::sleep(std::time::Duration::from_millis(100));
     }
     let _ = child.kill();
+    let _ = child.wait();
     Err("the X server of the sandbox (xwayland-satellite) did not start".into())
 }
 
@@ -597,6 +629,52 @@ mod tests {
         ]);
         let hooks = at(&["--ro-bind", &s(&git.join("hooks")), &s(&git.join("hooks"))]);
         assert!(project < own && own < config && own < hooks);
+    }
+
+    #[test]
+    fn a_display_left_by_a_killed_server_is_taken_back() {
+        use std::time::{Duration, SystemTime};
+        let tmp = std::env::temp_dir().join(format!("donjon-x-{}", std::process::id()));
+        std::fs::create_dir_all(tmp.join(".X11-unix")).unwrap();
+        let stale = Duration::from_secs(30);
+        let files = |n: u32| {
+            (
+                tmp.join(format!(".X11-unix/X{n}")),
+                tmp.join(format!(".X{n}-lock")),
+            )
+        };
+        let age = |p: &Path, secs: u64| {
+            let f = File::options().write(true).open(p).unwrap();
+            f.set_modified(SystemTime::now() - Duration::from_secs(secs))
+                .unwrap();
+        };
+
+        // Nothing there.
+        assert!(display_free(&tmp, 50, stale));
+
+        // A server that answers.
+        let (sock, lock) = files(51);
+        let _listener = UnixListener::bind(&sock).unwrap();
+        std::fs::write(&lock, "1\n").unwrap();
+        age(&lock, 600);
+        assert!(!display_free(&tmp, 51, stale));
+        assert!(lock.exists());
+
+        // A server that is starting: a fresh lock, nothing listening yet.
+        let (_, lock) = files(52);
+        std::fs::write(&lock, "1\n").unwrap();
+        assert!(!display_free(&tmp, 52, stale));
+        assert!(lock.exists());
+
+        // Left by a killed server: a dead socket and its lock, old enough.
+        let (sock, lock) = files(53);
+        drop(UnixListener::bind(&sock).unwrap());
+        std::fs::write(&lock, "1\n").unwrap();
+        assert!(!display_free(&tmp, 53, stale));
+        assert!(display_free(&tmp, 53, Duration::ZERO));
+        assert!(!sock.exists() && !lock.exists());
+
+        std::fs::remove_dir_all(&tmp).unwrap();
     }
 
     #[test]
