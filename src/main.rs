@@ -292,6 +292,27 @@ fn show(name: &str) -> Result<i32> {
     Ok(0)
 }
 
+/// The second the machine booted, from the `btime SECONDS` line of
+/// /proc/stat. None if it is missing or unreadable.
+fn boot_time() -> Option<u64> {
+    let stat = std::fs::read_to_string("/proc/stat").ok()?;
+    stat.lines()
+        .find_map(|line| line.strip_prefix("btime "))
+        .and_then(|secs| secs.trim().parse().ok())
+}
+
+/// The second a process started, to tell a live session from a stale log
+/// whose PID has been handed out again. Field 22 of /proc/PID/stat is the
+/// start time in clock ticks (100 a second) since boot; field 2 is the
+/// command, parenthesised and free to hold spaces and parentheses, so the
+/// count starts after the last `)`. None if /proc says nothing usable.
+fn process_started(pid: u32) -> Option<u64> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let fields = &stat[stat.rfind(')')? + 1..];
+    let ticks: u64 = fields.split_whitespace().nth(19)?.parse().ok()?;
+    Some(boot_time()? + ticks / 100)
+}
+
 fn log(name: &str, view: journal::View) -> Result<i32> {
     let p = config::paths(name)?;
     let files = config::logs(&p.state);
@@ -324,8 +345,17 @@ fn log(name: &str, view: journal::View) -> Result<i32> {
             journal::Session {
                 started,
                 text: std::fs::read_to_string(path).unwrap_or_default(),
-                alive: pid
-                    .is_some_and(|pid| std::path::Path::new(&format!("/proc/{pid}")).exists()),
+                alive: pid.is_some_and(|pid| match (started, process_started(pid)) {
+                    // PIDs are reused. The donjon of the session started
+                    // before it opened its log — possibly long before, if it
+                    // had packages to build; a process that took the same PID
+                    // afterwards started later.
+                    (Some(started), Some(begun)) => begun <= started + 2,
+                    (Some(_), None) => false,
+                    // No start time in the name: all we can ask is that
+                    // some process still holds the PID.
+                    (None, _) => std::path::Path::new(&format!("/proc/{pid}")).exists(),
+                }),
                 record: record.exists().then_some(record),
                 files,
             }

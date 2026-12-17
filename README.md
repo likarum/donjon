@@ -201,6 +201,10 @@ $ donjon game -- mitmproxy -n -r /run/donjon/record/SESSION.mitm
 - The recorder runs in the sandbox: a program that wants to hide from it can
   talk to the proxy directly, or read the earlier recordings. The proxy
   outside the sandbox stays the one that decides what goes out.
+- Only what goes through the proxy variables is recorded. The connections
+  redirected by `log_all` and the plain TCP connections to the `net.hosts`
+  addresses reach the proxy directly: they are in the log, without their
+  content.
 - The recorder answers a connection before the proxy is asked: a program sees
   a denied domain as a server that answers with an error, and a connection on
   which the program sends nothing is not in the log.

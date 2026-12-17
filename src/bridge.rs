@@ -84,8 +84,13 @@ fn start_recorder(flows: &str, bundle: &str) -> Result<Child> {
         .spawn()
         .map_err(|e| format!("mitmdump: {e}"))?;
     for _ in 0..300 {
-        if authority.exists() && TcpStream::connect(("127.0.0.1", RECORD_PORT)).is_ok() {
-            return Ok(child);
+        // The probe is a connection the recorder would record, so it is tried
+        // only once the certificate is written, and only one of them succeeds.
+        if authority.exists() {
+            if let Ok(probe) = TcpStream::connect(("127.0.0.1", RECORD_PORT)) {
+                let _ = probe.shutdown(Shutdown::Both);
+                return Ok(child);
+            }
         }
         if let Ok(Some(status)) = child.try_wait() {
             return Err(format!("the recorder (mitmdump) stopped at once: {status}"));
@@ -96,15 +101,30 @@ fn start_recorder(flows: &str, bundle: &str) -> Result<Child> {
     Err("the recorder (mitmdump) did not start".into())
 }
 
-/// SIGTERM, not SIGKILL: the recorder has to flush its file.
+/// SIGTERM, not SIGKILL: the recorder has to flush its file. The wait is bounded
+/// to five seconds, so a recorder that does not go away cannot hold the command
+/// that has already finished.
 fn stop_recorder(mut child: Child) {
+    // An external `kill`: the crate has no libc dependency, and coreutils is
+    // always in the sandbox env (see `BASE` in `src/lock.rs`).
     let asked = Command::new("kill")
         .arg(child.id().to_string())
         .status()
         .is_ok_and(|s| s.success());
     if !asked {
         let _ = child.kill();
+        let _ = child.wait();
+        return;
     }
+    for _ in 0..50 {
+        match child.try_wait() {
+            Ok(Some(_)) => return,
+            Ok(None) => std::thread::sleep(std::time::Duration::from_millis(100)),
+            Err(_) => break,
+        }
+    }
+    // It did not flush in time; it is left no choice.
+    let _ = child.kill();
     let _ = child.wait();
 }
 
