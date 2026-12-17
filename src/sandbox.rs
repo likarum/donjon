@@ -475,18 +475,7 @@ fn run_in(l: &Launch, p: &Paths, rt: &Path, x: &mut Option<Child>) -> Result<i32
     write("passwd", format!("{user}:x:{uid}:{gid}::{home}:/bin/sh\n"))?;
     write("group", format!("{user}:x:{gid}:\n"))?;
     write("hosts", "127.0.0.1 localhost\n::1 localhost\n".into())?;
-    write(
-        "proxychains.conf",
-        format!(
-            "strict_chain\nquiet_mode\nproxy_dns\nlocalnet 127.0.0.0/255.0.0.0\n\
-             [ProxyList]\nhttp 127.0.0.1 {}\n",
-            if l.cfg.net.record {
-                RECORD_PORT
-            } else {
-                PROXY_PORT
-            }
-        ),
-    )?;
+    write("proxychains.conf", proxychains_conf())?;
 
     let net = &l.cfg.net;
     let mut session = None;
@@ -544,8 +533,20 @@ fn run_in(l: &Launch, p: &Paths, rt: &Path, x: &mut Option<Child>) -> Result<i32
     Ok(code)
 }
 
+/// Configuration of proxychains-ng, which carries the connections that ignore
+/// the proxy variables. It always points at the policy proxy, never at the
+/// recorder: the recorder is an HTTP proxy, not a TCP relay, and raw
+/// connections (`net.hosts`, on any port) would not survive it. They are
+/// logged, but not recorded.
+fn proxychains_conf() -> String {
+    format!(
+        "strict_chain\nquiet_mode\nproxy_dns\nlocalnet 127.0.0.0/255.0.0.0\n\
+         [ProxyList]\nhttp 127.0.0.1 {PROXY_PORT}\n"
+    )
+}
+
 /// The command of a session, for its log: one line, without anything a
-/// terminal would interpret.
+/// terminal would interpret. A line cut short ends in `…`.
 fn printable(command: &[String]) -> String {
     if command.is_empty() {
         return "shell".into();
@@ -554,9 +555,11 @@ fn printable(command: &[String]) -> String {
         .join(" ")
         .chars()
         .map(|c| if c.is_control() { ' ' } else { c })
-        .take(200)
         .collect();
-    line
+    match line.char_indices().nth(200) {
+        Some((i, _)) => format!("{}…", &line[..i]),
+        None => line,
+    }
 }
 
 #[cfg(test)]
@@ -784,12 +787,48 @@ mod tests {
     }
 
     #[test]
+    fn the_recorder_stays_out_of_the_raw_connections() {
+        let h = Host {
+            record: Some(("/state/t/record".into(), "1-2.mitm".into())),
+            ..host()
+        };
+        let a = launch_args(
+            "[net]\nrecord=true\nhosts=[\"198.51.100.7\"]\n",
+            "/work/p",
+            &[],
+            h,
+        );
+        // What honours the proxy variables goes through the recorder.
+        assert!(has(
+            &a,
+            &["--setenv", "HTTPS_PROXY", "http://127.0.0.1:3129"]
+        ));
+        assert!(has(
+            &a,
+            &[
+                "--setenv",
+                "LD_PRELOAD",
+                "/nix/store/env/lib/libproxychains4.so"
+            ]
+        ));
+        // What proxychains carries reaches the policy proxy directly.
+        let conf = proxychains_conf();
+        assert!(conf.contains("http 127.0.0.1 3128\n"));
+        assert!(!conf.contains("3129"));
+        assert!(conf.starts_with("strict_chain\nquiet_mode\nproxy_dns\n"));
+    }
+
+    #[test]
     fn the_logged_command_is_one_plain_line() {
         assert_eq!(printable(&[]), "shell");
         assert_eq!(
             printable(&["a".to_string(), "b\u{1b}[31m\nc".to_string()]),
             "a b [31m c"
         );
+        let long = printable(&["x".repeat(250)]);
+        assert_eq!(long.chars().count(), 201);
+        assert!(long.ends_with('…'));
+        assert_eq!(printable(&["y".repeat(200)]), "y".repeat(200));
     }
 
     #[test]
