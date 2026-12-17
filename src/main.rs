@@ -5,6 +5,7 @@ mod lock;
 mod proxy;
 mod sandbox;
 mod shim;
+mod trace;
 mod wayland;
 
 use config::Result;
@@ -19,6 +20,7 @@ donjon — bwrap sandboxes described by a TOML file
   donjon show NAME       what the sandbox can read, write and reach
   donjon log NAME        connections allowed and denied in the last sessions
   donjon log NAME --detail   every connection, in order
+  donjon log NAME --files    hidden paths asked for and accesses refused (fs.trace)
   donjon update NAME     move nixpkgs to the latest revision of the branch
   donjon update --all    the same for every sandbox
 
@@ -65,9 +67,11 @@ fn dispatch(args: &[String]) -> Result<i32> {
     match strs.as_slice() {
         [] | ["help"] | ["-h"] | ["--help"] => usage(),
         ["__bridge", ..] => bridge::run(&args[1..]),
+        ["__trace", ..] => trace::filter(&args[1..]),
         ["show", name] => show(name),
-        ["log", name] => log(name, false),
-        ["log", name, "--detail"] => log(name, true),
+        ["log", name] => log(name, journal::View::Summary),
+        ["log", name, "--detail"] => log(name, journal::View::Detail),
+        ["log", name, "--files"] => log(name, journal::View::Files),
         ["update", "--all"] => {
             for name in config::list()? {
                 update(&name)?;
@@ -220,6 +224,11 @@ fn show(name: &str) -> Result<i32> {
     }
     println!("  read-only          {}", or_none(&cfg.fs.ro));
     println!("  disposable writes  {}", or_none(&cfg.fs.cow));
+    if cfg.fs.trace {
+        println!(
+            "  traced             failed file accesses, under strace (donjon log {name} --files)"
+        );
+    }
     println!(
         "  domains (HTTPS)    {}",
         if cfg.net.domains.is_empty() {
@@ -304,7 +313,21 @@ fn process_started(pid: u32) -> Option<u64> {
     Some(boot_time()? + ticks / 100)
 }
 
-fn log(name: &str, detail: bool) -> Result<i32> {
+/// The reduced trace of a session. It is written from inside the sandbox,
+/// which is free to leave a file of any size, so the read is bounded before
+/// anything is allocated. None if the file is missing or unreadable.
+fn read_trace(path: &std::path::Path) -> Option<String> {
+    use std::io::Read;
+    let mut text = Vec::new();
+    std::fs::File::open(path)
+        .ok()?
+        .take(trace::MAX_TRACE as u64)
+        .read_to_end(&mut text)
+        .ok()?;
+    Some(String::from_utf8_lossy(&text).into_owned())
+}
+
+fn log(name: &str, view: journal::View) -> Result<i32> {
     let p = config::paths(name)?;
     let files = config::logs(&p.state);
     if files.is_empty() {
@@ -316,6 +339,7 @@ fn log(name: &str, detail: bool) -> Result<i32> {
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_secs());
+    let clock = journal::Clock::local();
     let sessions: Vec<journal::Session> = files
         .iter()
         .map(|path| {
@@ -325,6 +349,15 @@ fn log(name: &str, detail: bool) -> Result<i32> {
             let started = parts.next().and_then(|s| s.parse::<u64>().ok());
             let pid = parts.next().and_then(|s| s.parse::<u32>().ok());
             let record = config::recording(&p.state, path);
+            // Laid out only when asked for: each path is looked up on the host.
+            let trace_path = config::file_trace(&p.state, path);
+            let files = match view {
+                journal::View::Files => {
+                    read_trace(&trace_path).map(|t| trace::render(&t, &clock, &trace::on_host))
+                }
+                // The other views only say that a trace is there.
+                _ => trace_path.exists().then(String::new),
+            };
             journal::Session {
                 started,
                 text: std::fs::read_to_string(path).unwrap_or_default(),
@@ -340,12 +373,10 @@ fn log(name: &str, detail: bool) -> Result<i32> {
                     (None, _) => std::path::Path::new(&format!("/proc/{pid}")).exists(),
                 }),
                 record: record.exists().then_some(record),
+                files,
             }
         })
         .collect();
-    print!(
-        "{}",
-        journal::render(&sessions, now, &journal::Clock::local(), detail)
-    );
+    print!("{}", journal::render(&sessions, now, &clock, view));
     Ok(0)
 }

@@ -68,6 +68,7 @@ environment.systemPackages = [ inputs.donjon.packages.${pkgs.system}.default ];
 | `donjon show NAME` | Show what the sandbox can read, write and reach. |
 | `donjon log NAME` | List the connections allowed and denied, for each of the last ten sessions. |
 | `donjon log NAME --detail` | List every connection of those sessions, in order, with its time. |
+| `donjon log NAME --files` | List the hidden paths the programs asked for and the accesses refused (needs `fs.trace`). |
 | `donjon update NAME` | Move nixpkgs to the latest revision of the branch. |
 | `donjon update --all` | Do the same for every sandbox. |
 
@@ -90,6 +91,7 @@ is an error.
 | `fs.ro` | Host paths visible read-only. |
 | `fs.cow` | Host directories writable on the surface: writes stay in memory and vanish on exit. |
 | `fs.protect_git` | `true` by default: in a `fs.rw` path that holds a Git repository, `.git/config` and `.git/hooks` stay read-only. |
+| `fs.trace` | `true` to run the command under strace and keep the file accesses that failed. Opens nothing; see [Watching a program](#watching-a-program). |
 | `net.domains` | Domains reachable over HTTPS (port 443), subdomains included. |
 | `net.host_ports` | TCP ports of the host reachable at `127.0.0.1` from the sandbox. |
 | `net.hosts` | IP addresses reachable on any TCP port. For a machine you trust on your network. |
@@ -206,6 +208,48 @@ $ donjon game -- mitmproxy -n -r /run/donjon/record/SESSION.mitm
 - The recorder answers a connection before the proxy is asked: a program sees
   a denied domain as a server that answers with an error, and a connection on
   which the program sends nothing is not in the log.
+
+### Files
+
+In the sandbox, a path that was not declared does not exist: a program that
+looks for it gets "no such file", and nothing tells you it looked. With
+`trace = true` in `[fs]`, the command runs under
+[strace](https://strace.io) and `donjon log NAME --files` shows, for each
+session:
+
+```console
+$ donjon log game --files
+── Session 1 of 1 ── 2026-12-17 13:53:14 ── 58 s ── exit 0
+  command    steam-run /home/me/MyGame/start
+  Asked for, hidden from the sandbox (present on the host)
+    13:53:14      7  /etc/machine-id  (game.bin, libuv-worker)
+    13:53:16      1  /home/me/.ssh  (game.bin)
+  Refused
+    13:53:20      1  /data/saves/slot1  EROFS openat  (game.bin)
+```
+
+- The first list is what the sandbox hid: paths the programs asked for, that
+  exist on your machine and not in the sandbox. A path missing on both sides
+  is not shown: programs probe thousands of them.
+- The second list is what the sandbox refused: a write on a `fs.ro` path, a
+  file of another user.
+- Each line has the time of the first attempt, the number of attempts and the
+  programs that made them.
+
+`trace` is for the time of an analysis too:
+
+- strace slows the programs down, and a program that refuses to be traced, or
+  that traces its own children, does not work under it.
+- The trace is written from inside the sandbox: a program that wants to hide
+  from it can alter it. `donjon log --files` treats it as untrusted text.
+- The trace is capped: past a large number of distinct paths the listing ends
+  with the number of calls it did not keep, and a trace file is read only up to
+  a few MiB.
+- To tell whether a path is hidden, `donjon log --files` looks each one up on
+  the host, without following links. Nothing is looked up while the sandbox
+  runs.
+- Being asked for is not being read: a hidden path stayed hidden. A program
+  often looks for a well-known path without wanting its content.
 
 ## Package versions
 

@@ -70,6 +70,9 @@ pub struct Host {
     /// With `net.record`: the host directory of the recordings and the file
     /// name of this session.
     pub record: Option<(PathBuf, String)>,
+    /// With `fs.trace`: the host directory of the file traces and the file
+    /// name of this session.
+    pub trace: Option<(PathBuf, String)>,
 }
 
 fn existing(paths: &[&str]) -> Vec<PathBuf> {
@@ -363,14 +366,25 @@ pub fn arguments(l: &Launch, h: &Host) -> Vec<String> {
     }
 
     let shell = [format!("{env}/bin/bash")];
-    let command: Vec<&str> = if l.command.is_empty() {
-        &shell[..]
-    } else {
-        l.command
-    }
-    .iter()
-    .map(String::as_str)
-    .collect();
+    // With a file trace, strace runs the command and hands its output to
+    // donjon, in the sandbox, which reduces it as it comes.
+    let tracer = match &h.trace {
+        Some((dir, file)) => {
+            let trace_dir = format!("{BOX_RUN}/trace");
+            add(&["--bind", &s(dir), &trace_dir]);
+            crate::trace::strace(&me, &format!("{trace_dir}/{file}"))
+        }
+        None => Vec::new(),
+    };
+    let command: Vec<&str> = tracer
+        .iter()
+        .chain(if l.command.is_empty() {
+            &shell[..]
+        } else {
+            l.command
+        })
+        .map(String::as_str)
+        .collect();
     if networked {
         // With a recorder, the programs talk to it; it talks to the proxy.
         let record = h.record.as_ref();
@@ -478,28 +492,41 @@ fn run_in(l: &Launch, p: &Paths, rt: &Path, x: &mut Option<Child>) -> Result<i32
     write("proxychains.conf", proxychains_conf())?;
 
     let net = &l.cfg.net;
+    let private_dir = |dir: &Path| {
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(dir)
+            .map_err(|e| format!("{}: {e}", dir.display()))
+    };
     let mut session = None;
-    if net.any() {
-        let sock = rt.join("proxy.sock");
-        let listener = UnixListener::bind(&sock).map_err(|e| format!("{}: {e}", sock.display()))?;
+    // A session has a log as soon as there is something to write in it.
+    if net.any() || l.cfg.fs.trace {
         let log_path = crate::config::new_log(&p.state)?;
         let log = proxy::open_log(
             File::create(&log_path).map_err(|e| format!("{}: {e}", log_path.display()))?,
         );
         proxy::note(&log, &format!("START {}", printable(l.command)));
+        if l.cfg.fs.trace {
+            let dir = crate::config::trace_dir(&p.state);
+            private_dir(&dir)?;
+            let file = crate::config::file_trace(&p.state, &log_path);
+            let name = file.file_name().unwrap_or_default().to_string_lossy();
+            h.trace = Some((dir, name.into_owned()));
+        }
+        session = Some((log, log_path));
+    }
+    if let Some((log, log_path)) = session.as_ref().filter(|_| net.any()) {
+        let sock = rt.join("proxy.sock");
+        let listener = UnixListener::bind(&sock).map_err(|e| format!("{}: {e}", sock.display()))?;
         if net.record {
             // Recordings hold passwords and tokens in the clear.
             let dir = crate::config::record_dir(&p.state);
-            std::fs::DirBuilder::new()
-                .recursive(true)
-                .mode(0o700)
-                .create(&dir)
-                .map_err(|e| format!("{}: {e}", dir.display()))?;
-            let file = crate::config::recording(&p.state, &log_path);
+            private_dir(&dir)?;
+            let file = crate::config::recording(&p.state, log_path);
             let name = file.file_name().unwrap_or_default().to_string_lossy();
             h.record = Some((dir, name.into_owned()));
         }
-        session = Some(log.clone());
         proxy::serve(
             listener,
             Policy {
@@ -507,7 +534,7 @@ fn run_in(l: &Launch, p: &Paths, rt: &Path, x: &mut Option<Child>) -> Result<i32
                 host_ports: net.host_ports.clone(),
                 hosts: net.hosts.clone(),
             },
-            log,
+            log.clone(),
         );
     }
 
@@ -527,7 +554,7 @@ fn run_in(l: &Launch, p: &Paths, rt: &Path, x: &mut Option<Child>) -> Result<i32
         .status()
         .map_err(|e| format!("{bwrap}: {e}"))?;
     let code = status.code().unwrap_or(1);
-    if let Some(log) = &session {
+    if let Some((log, _)) = &session {
         proxy::note(log, &format!("END {code}"));
     }
     Ok(code)
@@ -784,6 +811,33 @@ mod tests {
                 "/nix/store/env/bin/bash"
             ]
         ));
+    }
+
+    #[test]
+    fn a_file_trace_wraps_the_command_only() {
+        let h = Host {
+            trace: Some(("/state/t/trace".into(), "1-2.trace".into())),
+            ..host()
+        };
+        let cmd = ["make".to_string()];
+        let a = launch_args("[net]\nhost_ports=[8080]\n", "/work/p", &cmd, h);
+        assert!(has(&a, &["--bind", "/state/t/trace", "/run/donjon/trace"]));
+        assert!(has(
+            &a,
+            &[
+                "__bridge",
+                "/run/donjon/proxy.sock",
+                "3128",
+                "8080",
+                "--",
+                "strace"
+            ]
+        ));
+        assert!(a.ends_with(&[
+            "|/run/donjon/donjon __trace /run/donjon/trace/1-2.trace".to_string(),
+            "--".to_string(),
+            "make".to_string()
+        ]));
     }
 
     #[test]

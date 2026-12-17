@@ -138,5 +138,16 @@ entry=$t/share/applications/donjon-e2e.desktop
 grep -qx "Exec=donjon e2e" "$entry" && grep -qx "Name=E2E" "$entry" && grep -qx "Icon=$HOME/icon.png" "$entry" ||
     { echo "FAILED: menu entry" >&2; failed=1; }
 
+# File trace: a hidden path that exists on the host, and a refused write.
+sed -i 's|^cow = .*|&\ntrace = true|' "$XDG_CONFIG_HOME/donjon/e2e.toml"
+(cd "$t/work" && "$donjon" e2e -- sh -c "cat $t/outside-sandbox; cat $t/never-existed; echo x > $t/data/g; exit 3") 2>/dev/null &&
+    { echo "FAILED: exit status under the file trace" >&2; failed=1; }
+files=$("$donjon" log e2e --files)
+echo "$files"
+grep -Eq "^    [0-9:]{8} +1  $t/outside-sandbox  \\(cat\\)$" <<<"$files" || { echo "FAILED: hidden path not shown" >&2; failed=1; }
+grep -Eq "^    [0-9:]{8} +1  $t/data/g  EROFS " <<<"$files" || { echo "FAILED: refused write not shown" >&2; failed=1; }
+grep -Eq "^    .*never-existed" <<<"$files" && { echo "FAILED: a path missing on both sides is shown" >&2; failed=1; }
+grep -q "── exit 3$" <<<"$files" || { echo "FAILED: exit status of the traced command" >&2; failed=1; }
+
 (( failed )) && exit 1
 echo "End-to-end test passed."
