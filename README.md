@@ -242,6 +242,9 @@ $ donjon log game --files
   that traces its own children, does not work under it.
 - The trace is written from inside the sandbox: a program that wants to hide
   from it can alter it. `donjon log --files` treats it as untrusted text.
+- The trace is capped: past a large number of distinct paths the listing ends
+  with the number of calls it did not keep, and a trace file is read only up to
+  a few MiB.
 - To tell whether a path is hidden, `donjon log --files` looks each one up on
   the host, without following links. Nothing is looked up while the sandbox
   runs.

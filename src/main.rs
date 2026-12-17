@@ -313,6 +313,20 @@ fn process_started(pid: u32) -> Option<u64> {
     Some(boot_time()? + ticks / 100)
 }
 
+/// The reduced trace of a session. It is written from inside the sandbox,
+/// which is free to leave a file of any size, so the read is bounded before
+/// anything is allocated. None if the file is missing or unreadable.
+fn read_trace(path: &std::path::Path) -> Option<String> {
+    use std::io::Read;
+    let mut text = Vec::new();
+    std::fs::File::open(path)
+        .ok()?
+        .take(trace::MAX_TRACE as u64)
+        .read_to_end(&mut text)
+        .ok()?;
+    Some(String::from_utf8_lossy(&text).into_owned())
+}
+
 fn log(name: &str, view: journal::View) -> Result<i32> {
     let p = config::paths(name)?;
     let files = config::logs(&p.state);
@@ -336,12 +350,14 @@ fn log(name: &str, view: journal::View) -> Result<i32> {
             let pid = parts.next().and_then(|s| s.parse::<u32>().ok());
             let record = config::recording(&p.state, path);
             // Laid out only when asked for: each path is looked up on the host.
-            let files = std::fs::read_to_string(config::file_trace(&p.state, path))
-                .ok()
-                .map(|text| match view {
-                    journal::View::Files => trace::render(&text, &clock, &trace::on_host),
-                    _ => String::new(),
-                });
+            let trace_path = config::file_trace(&p.state, path);
+            let files = match view {
+                journal::View::Files => {
+                    read_trace(&trace_path).map(|t| trace::render(&t, &clock, &trace::on_host))
+                }
+                // The other views only say that a trace is there.
+                _ => trace_path.exists().then(String::new),
+            };
             journal::Session {
                 started,
                 text: std::fs::read_to_string(path).unwrap_or_default(),

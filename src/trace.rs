@@ -34,6 +34,13 @@ const KEPT: [&str; 5] = ["ENOENT", "ENOTDIR", "EACCES", "EROFS", "EPERM"];
 const REFUSED: [&str; 3] = ["EACCES", "EROFS", "EPERM"];
 /// Distinct entries kept for a session; the rest is counted as dropped.
 const MAX_ENTRIES: usize = 50_000;
+/// Bytes of reduced trace read back on the host. The file is the sandbox's to
+/// write, so its size is not trusted: a minute of a real Electron application
+/// reduces to about 230 kB, so a few MiB is already far more than a session
+/// produces.
+pub const MAX_TRACE: usize = 4 << 20;
+/// Calls waiting for their `<... resumed>` line.
+const MAX_PENDING: usize = 4_096;
 
 #[derive(Debug, PartialEq, Clone)]
 struct Call {
@@ -159,7 +166,11 @@ impl Parser {
         let (time, call) = rest.split_once(' ')?;
         let time: u64 = time.split('.').next()?.parse().ok()?;
         if let Some(start) = call.strip_suffix(" <unfinished ...>") {
-            self.pending.insert(pid.to_string(), start.to_string());
+            // A call whose process was killed never resumes: without a bound
+            // its start line would stay in the map for the whole session.
+            if self.pending.len() < MAX_PENDING || self.pending.contains_key(pid) {
+                self.pending.insert(pid.to_string(), start.to_string());
+            }
             return None;
         }
         let joined;
@@ -333,11 +344,27 @@ fn plain(field: &str) -> bool {
         && field.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
 
+/// The start of the file, up to `MAX_TRACE` and to a line boundary, so that a
+/// line cut in two is dropped rather than parsed in part.
+fn bounded(text: &str) -> &str {
+    if text.len() <= MAX_TRACE {
+        return text;
+    }
+    match text.as_bytes()[..MAX_TRACE]
+        .iter()
+        .rposition(|b| *b == b'\n')
+    {
+        Some(end) => &text[..end],
+        None => "",
+    }
+}
+
 /// The reduced trace, written by the sandbox: nothing in it is trusted.
 fn read(text: &str) -> (Vec<Entry>, u64) {
     let mut entries = Vec::new();
     let mut dropped = 0;
-    for line in text.lines() {
+    let mut over = 0;
+    for line in bounded(text).lines() {
         let f: Vec<&str> = line.split('\t').collect();
         match f.as_slice() {
             ["dropped", n] => dropped = n.parse().unwrap_or(0),
@@ -350,6 +377,10 @@ fn read(text: &str) -> (Vec<Entry>, u64) {
                     continue;
                 };
                 if !plain(error) || !plain(syscall) || path.first() != Some(&b'/') {
+                    continue;
+                }
+                if entries.len() >= MAX_ENTRIES {
+                    over += 1;
                     continue;
                 }
                 entries.push(Entry {
@@ -365,7 +396,7 @@ fn read(text: &str) -> (Vec<Entry>, u64) {
             _ => {}
         }
     }
-    (entries, dropped)
+    (entries, dropped + over)
 }
 
 struct Row {
@@ -598,6 +629,48 @@ mod tests {
         assert!(!out.contains('\u{1b}'));
         assert!(out.contains("/etc/z  (p\\x1bq)"));
         assert_eq!(out.lines().count(), 2);
+    }
+
+    #[test]
+    fn a_trace_with_more_entries_than_the_cap_counts_the_rest_as_dropped() {
+        let line = "1\t2\t3\tENOENT\topenat\tp\t/etc/a\n";
+        let text = line.repeat(MAX_ENTRIES + 10);
+        let (entries, dropped) = read(&text);
+        assert_eq!(entries.len(), MAX_ENTRIES);
+        assert_eq!(dropped, 10);
+        let out = render(&text, &UTC, &|_| false);
+        assert!(out.contains("(10 more calls not kept"));
+    }
+
+    #[test]
+    fn what_is_past_the_size_cap_is_ignored_and_no_half_line_is_parsed() {
+        let kept = "1\t2\t3\tENOENT\topenat\tp\t/etc/kept\n";
+        let cut = "1\t2\t3\tENOENT\topenat\tp\t/etc/cut-off\n";
+        // The cap falls 20 bytes into the last line, which is dropped whole.
+        let pad = MAX_TRACE - kept.len() - 20;
+        let text = format!("{}\n{kept}{cut}", "x".repeat(pad - 1));
+        assert!(text.len() > MAX_TRACE);
+        let (entries, dropped) = read(&text);
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].path, b"/etc/kept");
+        assert_eq!(dropped, 0);
+        assert_eq!(read(&"y".repeat(MAX_TRACE + 1)).0.len(), 0);
+    }
+
+    #[test]
+    fn calls_that_never_resume_do_not_fill_the_pending_map() {
+        let mut p = Parser::default();
+        for pid in 0..MAX_PENDING + 100 {
+            let line =
+                format!(r#"{pid}<a> 1.0 openat(AT_FDCWD</>, "/etc/x", O_RDONLY <unfinished ...>"#);
+            assert!(p.line(&line).is_none());
+        }
+        assert_eq!(p.pending.len(), MAX_PENDING);
+        // A call still in the map resumes as before.
+        let c = p
+            .line(r#"0<a> 1.2 <... openat resumed>) = -1 ENOENT (x)"#)
+            .unwrap();
+        assert_eq!(c.path, b"/etc/x");
     }
 
     #[test]
