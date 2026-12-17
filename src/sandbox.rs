@@ -123,6 +123,8 @@ fn gamepads() -> Vec<PathBuf> {
 /// when its files are removed: a server that is starting has a lock before
 /// it listens.
 const STALE_DISPLAY: std::time::Duration = std::time::Duration::from_secs(30);
+/// Past this display number the search gives up rather than turn for ever.
+const LAST_DISPLAY: u32 = 250;
 
 /// Whether display `n` can be taken, under `tmp` (`/tmp`). A server killed
 /// with its sandbox leaves its socket and its lock: they are removed, so
@@ -133,17 +135,24 @@ fn display_free(tmp: &Path, n: u32, stale_after: std::time::Duration) -> bool {
     if std::os::unix::net::UnixStream::connect(&sock).is_ok() {
         return false;
     }
-    let gone = |p: &Path| match std::fs::symlink_metadata(p) {
+    // Both files are judged before either is removed: a display that stays
+    // taken must keep its lock, and a server that is starting holds one
+    // before it listens.
+    let stale = |p: &Path| match std::fs::symlink_metadata(p) {
         Err(_) => true,
-        Ok(md) => {
-            md.modified()
-                .ok()
-                .and_then(|t| t.elapsed().ok())
-                .is_some_and(|age| age >= stale_after)
-                && std::fs::remove_file(p).is_ok()
-        }
+        Ok(md) => md
+            .modified()
+            .ok()
+            .and_then(|t| t.elapsed().ok())
+            .is_some_and(|age| age >= stale_after),
     };
-    gone(&lock) && gone(&sock)
+    if !stale(&lock) || !stale(&sock) {
+        return false;
+    }
+    let _ = std::fs::remove_file(&lock);
+    let _ = std::fs::remove_file(&sock);
+    // Under a sticky /tmp the files of another user cannot be removed.
+    !lock.exists() && !sock.exists()
 }
 
 /// X server reserved for the sandbox: its windows are displayed through
@@ -153,12 +162,13 @@ fn display_free(tmp: &Path, n: u32, stale_after: std::time::Duration) -> bool {
 /// It runs under bwrap, in a PID namespace tied to this process: however
 /// donjon ends, killed included, the server and Xwayland end with it.
 fn start_x(env: &str) -> Result<(Child, u32)> {
-    let mut n = 50;
-    while !display_free(Path::new("/tmp"), n, STALE_DISPLAY) {
-        n += 1;
-    }
+    let n = (50..LAST_DISPLAY)
+        .find(|n| display_free(Path::new("/tmp"), *n, STALE_DISPLAY))
+        .ok_or("no free display number for the X server of the sandbox")?;
     let program = format!("{env}/bin/xwayland-satellite");
     let bwrap = bwrap_program();
+    // Not a sandbox: the server needs the whole system. What this bwrap is
+    // for is the PID namespace that ends with donjon.
     let mut child = Command::new(&bwrap)
         .args(["--dev-bind", "/", "/", "--proc", "/proc"])
         .args(["--unshare-pid", "--die-with-parent", "--", &program])
@@ -665,6 +675,15 @@ mod tests {
         std::fs::write(&lock, "1\n").unwrap();
         assert!(!display_free(&tmp, 52, stale));
         assert!(lock.exists());
+
+        // An old lock beside a socket that is not old enough: the display
+        // stays taken, and it keeps its lock.
+        let (sock, lock) = files(54);
+        drop(UnixListener::bind(&sock).unwrap());
+        std::fs::write(&lock, "1\n").unwrap();
+        age(&lock, 600);
+        assert!(!display_free(&tmp, 54, stale));
+        assert!(lock.exists() && sock.exists());
 
         // Left by a killed server: a dead socket and its lock, old enough.
         let (sock, lock) = files(53);
