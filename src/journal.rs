@@ -87,6 +87,19 @@ pub struct Session {
     pub alive: bool,
     /// Recording of the session (`net.record`), when the file exists.
     pub record: Option<PathBuf>,
+    /// File accesses of the session (`fs.trace`), already laid out.
+    pub files: Option<String>,
+}
+
+/// What `donjon log` shows of each session.
+#[derive(Clone, Copy, PartialEq)]
+pub enum View {
+    /// One line per target.
+    Summary,
+    /// Every connection, in order.
+    Detail,
+    /// The file accesses instead of the connections.
+    Files,
 }
 
 /// `TIME KIND DETAIL`; logs written before 0.5.0 have no time.
@@ -132,7 +145,7 @@ fn render_session(
     total: usize,
     now: u64,
     clock: &Clock,
-    detail: bool,
+    view: View,
 ) -> String {
     let events: Vec<(Option<u64>, &str, &str)> = s.text.lines().filter_map(parse_line).collect();
     let find = |kind: &str| events.iter().find(|e| e.1 == kind);
@@ -163,6 +176,17 @@ fn render_session(
         out.push_str(&format!("  recording  {}\n", r.display()));
     }
 
+    if view == View::Files {
+        match &s.files {
+            Some(files) => out.push_str(files),
+            None => out.push_str("  No file trace (fs.trace).\n"),
+        }
+        return out;
+    }
+    if s.files.is_some() {
+        out.push_str("  files      traced (--files)\n");
+    }
+
     let connections: Vec<&(Option<u64>, &str, &str)> = events
         .iter()
         .filter(|e| KINDS.iter().any(|(k, _)| *k == e.1))
@@ -171,7 +195,7 @@ fn render_session(
         out.push_str("  No connection.\n");
         return out;
     }
-    if detail {
+    if view == View::Detail {
         for (time, kind, target) in connections {
             let at = time.map(|t| clock.time(t)).unwrap_or_default();
             out.push_str(&format!("    {at:<8}  {kind:<6}  {target}\n"));
@@ -208,12 +232,12 @@ fn render_session(
 
 /// The sessions, oldest first, separated by a blank line. With `detail`,
 /// every connection in order instead of one line per target.
-pub fn render(sessions: &[Session], now: u64, clock: &Clock, detail: bool) -> String {
+pub fn render(sessions: &[Session], now: u64, clock: &Clock, view: View) -> String {
     let total = sessions.len();
     let blocks: Vec<String> = sessions
         .iter()
         .enumerate()
-        .map(|(i, s)| render_session(s, i + 1, total, now, clock, detail))
+        .map(|(i, s)| render_session(s, i + 1, total, now, clock, view))
         .collect();
     blocks.join("\n")
 }
@@ -232,6 +256,7 @@ mod tests {
             text: text.into(),
             alive,
             record: None,
+            files: None,
         }
     }
 
@@ -261,7 +286,7 @@ mod tests {
             c = T + 50,
             d = T + 55
         );
-        let out = render(&[session(&text, false)], T + 100, &PARIS, false);
+        let out = render(&[session(&text, false)], T + 100, &PARIS, View::Summary);
         let lines: Vec<&str> = out.lines().collect();
         assert_eq!(
             lines[0],
@@ -287,7 +312,7 @@ mod tests {
             a = T + 1,
             b = T + 2
         );
-        let out = render(&[session(&text, true)], T + 30, &PARIS, true);
+        let out = render(&[session(&text, true)], T + 30, &PARIS, View::Detail);
         assert!(out.starts_with("── Session 1 of 1 ── 2026-12-17 10:42:11 ── 30 s ── running\n"));
         assert!(out.contains("    10:42:12  OK      a.example.com:443\n"));
         assert!(out.contains("    10:42:13  DENIED  b.example.com:443 (x)\n"));
@@ -296,7 +321,7 @@ mod tests {
     #[test]
     fn a_session_without_an_end_is_running_or_interrupted() {
         let text = format!("{T} START shell\n");
-        let out = render(&[session(&text, false)], T + 9, &PARIS, false);
+        let out = render(&[session(&text, false)], T + 9, &PARIS, View::Summary);
         assert_eq!(
             out,
             "── Session 1 of 1 ── 2026-12-17 10:42:11 ── interrupted\n  command    shell\n  No connection.\n"
@@ -305,9 +330,25 @@ mod tests {
 
     #[test]
     fn sessions_are_numbered_and_separated() {
-        let out = render(&[session("", false), session("", false)], T, &PARIS, false);
+        let out = render(
+            &[session("", false), session("", false)],
+            T,
+            &PARIS,
+            View::Summary,
+        );
         assert!(out.contains("── Session 1 of 2 "));
         assert!(out.contains("\n\n── Session 2 of 2 "));
+    }
+
+    #[test]
+    fn the_file_view_replaces_the_connections() {
+        let text = format!("{T} START shell\n{a} OK a.example.com:443\n", a = T + 1);
+        let mut traced = session(&text, true);
+        traced.files = Some("  Refused\n    10:42:12      1  /data/f\n".into());
+        let out = render(&[traced, session(&text, true)], T + 5, &PARIS, View::Files);
+        assert!(out.contains("  command    shell\n  Refused\n    10:42:12      1  /data/f\n"));
+        assert!(out.contains("  No file trace (fs.trace).\n"));
+        assert!(!out.contains("a.example.com"));
     }
 
     #[test]
@@ -319,7 +360,7 @@ mod tests {
             )],
             T,
             &PARIS,
-            false,
+            View::Summary,
         );
         assert!(out.contains("  Allowed\n"));
         assert!(out.contains("     2  a.example.com:443\n"));

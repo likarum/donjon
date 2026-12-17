@@ -88,6 +88,9 @@ pub fn wanted(cfg: &Config) -> Vec<String> {
     if cfg.net.record {
         v.push("mitmproxy".into());
     }
+    if cfg.fs.trace {
+        v.push("strace".into());
+    }
     v
 }
 

@@ -63,6 +63,10 @@ pub struct Fs {
     /// the host.
     #[serde(default = "yes")]
     pub protect_git: bool,
+    /// Run the command under strace and keep the file accesses that failed:
+    /// `donjon log --files` shows the hidden paths the programs asked for.
+    #[serde(default)]
+    pub trace: bool,
 }
 
 impl Net {
@@ -227,8 +231,19 @@ pub fn recording(state: &Path, log: &Path) -> PathBuf {
     record_dir(state).join(stem).with_extension("mitm")
 }
 
+/// Where the file traces of a sandbox are kept (`fs.trace`), one per session.
+pub fn trace_dir(state: &Path) -> PathBuf {
+    state.join("trace")
+}
+
+/// File trace that goes with a session log: same name, in `trace_dir`.
+pub fn file_trace(state: &Path, log: &Path) -> PathBuf {
+    let stem = log.file_stem().unwrap_or_default();
+    trace_dir(state).join(stem).with_extension("trace")
+}
+
 /// Path of the log of a new session; older logs beyond the last few are
-/// removed, with their recordings.
+/// removed, with their recordings and file traces.
 pub fn new_log(state: &Path) -> Result<PathBuf> {
     let dir = state.join("log");
     std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
@@ -236,6 +251,7 @@ pub fn new_log(state: &Path) -> Result<PathBuf> {
     for stale in old.iter().take(old.len().saturating_sub(KEPT_LOGS - 1)) {
         let _ = std::fs::remove_file(stale);
         let _ = std::fs::remove_file(recording(state, stale));
+        let _ = std::fs::remove_file(file_trace(state, stale));
     }
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
